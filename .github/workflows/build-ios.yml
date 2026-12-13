@@ -1,0 +1,144 @@
+name: Build iOS Unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - "ios/**"
+      - ".github/workflows/build-ios.yml"
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen and CMake
+        run: |
+          brew install xcodegen cmake
+
+      - name: Cache Sherpa-ONNX iOS XCFrameworks
+        id: cache-sherpa
+        uses: actions/cache@v4
+        with:
+          path: ios/ThirdParty/sherpa-onnx
+          key: sherpa-onnx-ios-v2-latest
+
+      - name: Download Official Sherpa-ONNX iOS XCFrameworks
+        if: steps.cache-sherpa.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ios/ThirdParty/sherpa-onnx tmp_sherpa
+          DOWNLOAD_URL=$(curl -s https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/latest \
+            | python3 -c "import sys, json; assets = json.load(sys.stdin)['assets']; urls = [a['browser_download_url'] for a in assets if a['name'].endswith('-ios.tar.bz2')]; print(urls[0])")
+          echo "Downloading Sherpa-ONNX iOS archive: $DOWNLOAD_URL"
+          curl -L "$DOWNLOAD_URL" -o tmp_sherpa/sherpa-ios.tar.bz2
+          tar -xjf tmp_sherpa/sherpa-ios.tar.bz2 -C tmp_sherpa
+
+          SHERPA_XCF=$(find tmp_sherpa -maxdepth 4 -type d -name "sherpa-onnx.xcframework" | head -n 1)
+          ORT_XCF=$(find tmp_sherpa -maxdepth 5 -type d -name "onnxruntime.xcframework" | head -n 1)
+          echo "Found sherpa-onnx.xcframework: $SHERPA_XCF"
+          echo "Found onnxruntime.xcframework: $ORT_XCF"
+
+          cp -R "$SHERPA_XCF" ios/ThirdParty/sherpa-onnx/sherpa-onnx.xcframework
+          cp -R "$ORT_XCF" ios/ThirdParty/sherpa-onnx/onnxruntime.xcframework
+
+          # Normalize c-api.h include path so SherpaBridge.mm always finds "sherpa-onnx/c-api/c-api.h"
+          C_API_H=$(find ios/ThirdParty/sherpa-onnx/sherpa-onnx.xcframework -name "c-api.h" | head -n 1)
+          echo "Found c-api.h at: $C_API_H"
+          mkdir -p ios/ThirdParty/sherpa-onnx/include/sherpa-onnx/c-api
+          cp "$C_API_H" ios/ThirdParty/sherpa-onnx/include/sherpa-onnx/c-api/c-api.h
+          rm -rf tmp_sherpa
+
+      - name: Cache llama.cpp iOS Metal Static Library
+        id: cache-llama
+        uses: actions/cache@v4
+        with:
+          path: ios/ThirdParty/llama
+          key: llama-cpp-ios-arm64-metal-v1
+
+      - name: Build llama.cpp iOS arm64 Metal Static Library
+        if: steps.cache-llama.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git tmp_llama
+          cd tmp_llama
+
+          cmake -B build-ios-device -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
+            -DCMAKE_XCODE_ATTRIBUTE_SUPPORTED_PLATFORMS=iphoneos \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_METAL=ON \
+            -DGGML_METAL_EMBED_LIBRARY=ON \
+            -DGGML_METAL_TARGET_OS=ios \
+            -DGGML_BLAS=ON \
+            -DGGML_BLAS_VENDOR=Apple \
+            -DGGML_OPENMP=OFF \
+            -DGGML_NATIVE=OFF \
+            -DLLAMA_BUILD_COMMON=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_MTMD=OFF \
+            -DLLAMA_CURL=OFF \
+            -DLLAMA_OPENSSL=OFF \
+            -S .
+
+          cmake --build build-ios-device --config Release -j "$(sysctl -n hw.ncpu)" -- -quiet
+
+          cd ..
+          mkdir -p ios/ThirdParty/llama/include ios/ThirdParty/llama/lib
+          cp tmp_llama/include/llama.h ios/ThirdParty/llama/include/
+          cp tmp_llama/ggml/include/*.h ios/ThirdParty/llama/include/
+
+          LIBS=$(find tmp_llama/build-ios-device -path "*/Release-iphoneos/*.a" | tr '\n' ' ')
+          echo "Combining static archives: $LIBS"
+          libtool -static -o ios/ThirdParty/llama/lib/libllama_ios_combined.a $LIBS
+          rm -rf tmp_llama
+
+      - name: Generate Xcode project with XcodeGen
+        working-directory: ios
+        run: |
+          xcodegen generate
+
+      - name: Build Unsigned iOS App (arm64 Release)
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project OfflineBilingualSubtitle.xcodeproj \
+            -scheme OfflineBilingualSubtitle \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package Unsigned IPA
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          APP_PATH="build/Build/Products/Release-iphoneos/OfflineBilingualSubtitle.app"
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/
+          cd dist
+          zip -r -q OfflineBilingualSubtitle-iOS-unsigned.ipa Payload
+          ls -lh OfflineBilingualSubtitle-iOS-unsigned.ipa
+
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OfflineBilingualSubtitle-iOS-IPA
+          path: ios/dist/OfflineBilingualSubtitle-iOS-unsigned.ipa
+          retention-days: 30

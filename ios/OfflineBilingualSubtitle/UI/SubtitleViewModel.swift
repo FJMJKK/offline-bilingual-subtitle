@@ -1,0 +1,440 @@
+import AVFoundation
+import Foundation
+import SwiftUI
+import UIKit
+
+enum EngineLoadState: Equatable {
+    case idle
+    case loading(String)
+    case ready(String)
+    case missingModel(String)
+    case error(String)
+}
+
+private struct TranslationJob {
+    let entryId: Int64
+    let sourceText: String
+    let direction: TranslationDirection
+}
+
+@MainActor
+final class SubtitleViewModel: ObservableObject {
+
+    @Published var activeMode: TranslationMode = .enToZhPro
+    @Published var hasVadModel: Bool = false
+    @Published var hasMoonshineModel: Bool = false
+    @Published var hasSenseVoiceModel: Bool = false
+
+    @Published var asrState: EngineLoadState = .idle
+    @Published var llmState: EngineLoadState = .idle
+    @Published var availableLlmModels: [URL] = []
+    @Published var activeLlmModelName: String? = nil
+
+    @Published var isListening: Bool = false
+    @Published var activeAudioModeLabel: String = ""
+    @Published var audioMeter: AudioMeterState = AudioMeterState()
+    @Published var isSpeechDetected: Bool = false
+
+    @Published var currentDraftText: String = ""
+    @Published var entries: [SubtitleEntry] = []
+    @Published var errorBanner: String? = nil
+    @Published var toastMessage: String? = nil
+
+    let memoryProfile = DeviceMemoryProfile.current
+
+    private let storage = ModelStorageManager.shared
+    private let audioManager = AudioCaptureManager()
+    private let asrEngine = SherpaAsrEngine()
+    private let llamaTranslator = LlamaTranslator()
+
+    private var cachedBundle: AsrModelBundle?
+    private var nextEntryId: Int64 = 1
+
+    private var pendingJobs: [TranslationJob] = []
+    private var isLlmWorkerActive = false
+    private var recentContextHistory: [ContextPair] = []
+
+    var canStartListening: Bool {
+        if case .ready = asrState { return true }
+        return false
+    }
+
+    var hasTranscript: Bool {
+        !entries.isEmpty
+    }
+
+    init() {
+        storage.ensureDirectoryStructure()
+        refreshAndInitializeAll()
+    }
+
+    func isModeModelAvailable(_ mode: TranslationMode) -> Bool {
+        switch mode.backend {
+        case .moonshineEn: return hasMoonshineModel
+        case .senseVoice: return hasSenseVoiceModel
+        }
+    }
+
+    func refreshAndInitializeAll() {
+        Task {
+            await scanAndLoadAsr()
+        }
+        Task {
+            await scanAndLoadDefaultLlm()
+        }
+    }
+
+    func scanAndLoadAsr() async {
+        asrState = .loading("正在掃描「檔案」App 中的 ASR 模型…")
+        let bundle = storage.scanAsrModels()
+        cachedBundle = bundle
+        hasVadModel = bundle.hasVad
+        hasMoonshineModel = bundle.hasMoonshine
+        hasSenseVoiceModel = bundle.hasSenseVoice
+
+        if !bundle.hasVad {
+            asrState = .missingModel("請透過「檔案」App 將 silero_vad.onnx 放入「我的 iPhone/離線雙語字幕/asr/」")
+            return
+        }
+
+        if !bundle.hasMoonshine && !bundle.hasSenseVoice {
+            asrState = .missingModel("請將 moonshine/ 或 sensevoice/ 模型放入「我的 iPhone/離線雙語字幕/asr/」")
+            return
+        }
+
+        let initialMode: TranslationMode = bundle.hasMoonshine ? .enToZhPro : .autoBidirectional
+        activeMode = initialMode
+        await loadAsrForMode(initialMode, bundle: bundle, resumeListening: false)
+    }
+
+    func selectTranslationMode(_ mode: TranslationMode) {
+        if mode == activeMode, case .ready = asrState { return }
+        guard let bundle = cachedBundle else {
+            errorBanner = "請先放入 ASR 模型後點右上角重新掃描"
+            return
+        }
+        guard isModeModelAvailable(mode) else {
+            errorBanner = switch mode.backend {
+            case .senseVoice:
+                "此模式需要 SenseVoice-Small：請將 model.int8.onnx 與 tokens.txt 放入「我的 iPhone/離線雙語字幕/asr/sensevoice/」"
+            case .moonshineEn:
+                "找不到 Moonshine-Medium-EN：請確認「我的 iPhone/離線雙語字幕/asr/moonshine/」5 個檔案完整"
+            }
+            return
+        }
+
+        let wasListening = isListening
+        Task {
+            if wasListening {
+                await stopListeningInternal()
+            }
+            activeMode = mode
+            errorBanner = nil
+            await loadAsrForMode(mode, bundle: bundle, resumeListening: wasListening)
+        }
+    }
+
+    private func loadAsrForMode(_ mode: TranslationMode, bundle: AsrModelBundle, resumeListening: Bool) async {
+        let label = mode.backend == .moonshineEn
+            ? "Moonshine-Medium-EN"
+            : "SenseVoice-Small (\(mode.senseVoiceLanguage))"
+        asrState = .loading("正在載入 \(label)…")
+        currentDraftText = ""
+
+        do {
+            try await asrEngine.initialize(bundle: bundle, mode: mode)
+            asrState = .ready("\(label) + Silero VAD")
+            if resumeListening {
+                startListening()
+            }
+        } catch {
+            asrState = .error("ASR 載入失敗：\(error.localizedDescription)")
+        }
+    }
+
+    func scanAndLoadDefaultLlm() async {
+        let models = storage.scanLlmModels()
+        availableLlmModels = models
+
+        // 6GB iPhone（12 Pro Max / 13 Pro）優先挑選 0.6B 或 Q4_K_M 避免 OOM；18 Pro 優先挑 1.7B Q4_K_M
+        let preferred: URL? = if memoryProfile.isCompactMemoryDevice {
+            models.first { $0.lastPathComponent.localizedCaseInsensitiveContains("0.6B") }
+                ?? models.first { $0.lastPathComponent.localizedCaseInsensitiveContains("Q4_K_M") }
+                ?? models.first
+        } else {
+            models.first { $0.lastPathComponent.localizedCaseInsensitiveContains("Qwen3-1.7B") && $0.lastPathComponent.localizedCaseInsensitiveContains("Q4") }
+                ?? models.first { $0.lastPathComponent.localizedCaseInsensitiveContains("Qwen3-1.7B") }
+                ?? models.first
+        }
+
+        guard let target = preferred else {
+            activeLlmModelName = nil
+            llmState = .missingModel("請匯入 .gguf 模型（6GB 機型建議 Qwen3-0.6B-Q4_K_M.gguf，18 Pro 建議 Qwen3-1.7B-Q4_K_M.gguf）")
+            return
+        }
+
+        await loadLlmModel(at: target)
+    }
+
+    func loadLlmModel(at url: URL) async {
+        llamaTranslator.cancelCurrentTranslation()
+        llmState = .loading("正在以 Metal GPU 載入 \(url.lastPathComponent)…")
+        errorBanner = nil
+
+        do {
+            try await llamaTranslator.loadModel(at: url, config: .adaptiveDefault())
+            availableLlmModels = storage.scanLlmModels()
+            activeLlmModelName = url.lastPathComponent
+            llmState = .ready(url.lastPathComponent)
+        } catch {
+            activeLlmModelName = nil
+            llmState = .error("LLM 載入失敗：\(error.localizedDescription)")
+        }
+    }
+
+    func importLlmModel(from url: URL) {
+        Task {
+            llmState = .loading("正在匯入 \(url.lastPathComponent)…")
+            do {
+                let dest = try await Task.detached(priority: .userInitiated) {
+                    try ModelStorageManager.shared.importLlmModel(from: url)
+                }.value
+                await loadLlmModel(at: dest)
+                showToast("已匯入並載入 \(dest.lastPathComponent)")
+            } catch {
+                llmState = .error("模型匯入失敗：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func toggleListening() {
+        if isListening {
+            Task { await stopListeningInternal() }
+        } else {
+            requestMicrophonePermissionAndStart()
+        }
+    }
+
+    private func requestMicrophonePermissionAndStart() {
+        let session = AVAudioSession.sharedInstance()
+        switch session.recordPermission {
+        case .granted:
+            startListening()
+        case .undetermined:
+            session.requestRecordPermission { [weak self] granted in
+                Task { @MainActor in
+                    if granted {
+                        self?.startListening()
+                    } else {
+                        self?.errorBanner = "需要麥克風權限才能使用即時字幕，請至 iPhone「設定 → 隱私權 → 麥克風」開啟"
+                    }
+                }
+            }
+        case .denied:
+            errorBanner = "麥克風權限已被拒絕，請至 iPhone「設定 → 離線雙語字幕」開啟麥克風"
+        @unknown default:
+            break
+        }
+    }
+
+    private func startListening() {
+        guard !isListening else { return }
+        guard asrEngine.isInitialized else {
+            errorBanner = "ASR 引擎尚未準備完成，請先確認模型檔案"
+            return
+        }
+
+        asrEngine.resetSession()
+        errorBanner = nil
+        currentDraftText = ""
+        isSpeechDetected = false
+
+        do {
+            try audioManager.startCapture(
+                onAudioChunk: { [weak self] chunk in
+                    guard let self else { return }
+                    self.asrEngine.enqueueAudioChunk(
+                        chunk,
+                        onSpeechStateChanged: { [weak self] speaking in
+                            Task { @MainActor in
+                                self?.isSpeechDetected = speaking
+                            }
+                        },
+                        onDraftUpdated: { [weak self] draft in
+                            Task { @MainActor in
+                                self?.currentDraftText = draft
+                            }
+                        },
+                        onSentenceFinalized: { [weak self] result in
+                            Task { @MainActor in
+                                self?.handleFinalizedSentence(result)
+                            }
+                        }
+                    )
+                },
+                onMeterUpdated: { [weak self] meter in
+                    Task { @MainActor in
+                        self?.audioMeter = meter
+                    }
+                }
+            )
+            activeAudioModeLabel = audioManager.activeSessionModeLabel
+            isListening = true
+            UIApplication.shared.isIdleTimerDisabled = true // 啟用螢幕常亮
+        } catch {
+            isListening = false
+            UIApplication.shared.isIdleTimerDisabled = false
+            errorBanner = "錄音啟動失敗：\(error.localizedDescription)"
+        }
+    }
+
+    private func stopListeningInternal() async {
+        guard isListening else { return }
+        audioManager.stopCapture()
+        isListening = false
+        isSpeechDetected = false
+        audioMeter = AudioMeterState()
+        UIApplication.shared.isIdleTimerDisabled = false
+
+        await asrEngine.flushRemaining(
+            onDraftCleared: { [weak self] in
+                Task { @MainActor in self?.currentDraftText = "" }
+            },
+            onSentenceFinalized: { [weak self] result in
+                Task { @MainActor in self?.handleFinalizedSentence(result) }
+            }
+        )
+    }
+
+    func clearSubtitles() {
+        llamaTranslator.cancelCurrentTranslation()
+        pendingJobs.removeAll()
+        recentContextHistory.removeAll()
+        asrEngine.resetSession()
+        currentDraftText = ""
+        entries.removeAll()
+        errorBanner = nil
+    }
+
+    func copyFullTranscriptToClipboard() {
+        let text = buildFormattedTranscript()
+        guard !text.isEmpty else { return }
+        UIPasteboard.general.string = text
+        showToast("已複製完整雙語逐字稿")
+    }
+
+    func buildFormattedTranscript() -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return entries.map { entry in
+            let time = formatter.string(from: entry.timestamp)
+            switch entry.direction {
+            case .enToZh:
+                let zh = entry.translatedText.isEmpty ? "（尚未翻譯）" : entry.translatedText
+                return "[\(time)] (\(entry.direction.badge))\nEN: \(entry.sourceText)\nZH: \(zh)"
+            case .zhToEn:
+                let en = entry.translatedText.isEmpty ? "(Not translated)" : entry.translatedText
+                return "[\(time)] (\(entry.direction.badge))\nZH: \(entry.sourceText)\nEN: \(en)"
+            }
+        }.joined(separator: "\n\n")
+    }
+
+    func showToast(_ message: String) {
+        toastMessage = message
+        Task {
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            if toastMessage == message {
+                toastMessage = nil
+            }
+        }
+    }
+
+    private func handleFinalizedSentence(_ result: AsrFinalResult) {
+        let cleaned = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+
+        let id = nextEntryId
+        nextEntryId += 1
+
+        let shouldTranslate = llamaTranslator.isModelLoaded
+        let entry = SubtitleEntry(
+            id: id,
+            sourceText: cleaned,
+            translatedText: "",
+            direction: result.direction,
+            isFinalized: true,
+            isTranslating: shouldTranslate
+        )
+
+        currentDraftText = ""
+        entries.append(entry)
+
+        if shouldTranslate {
+            pendingJobs.append(TranslationJob(entryId: id, sourceText: cleaned, direction: result.direction))
+            pumpTranslationQueueIfNeeded()
+        }
+    }
+
+    /// 單執行緒循序翻譯排程：逐句送入 LlamaTranslator 的序列佇列，並更新前 1~2 句上下文語境
+    private func pumpTranslationQueueIfNeeded() {
+        guard !isLlmWorkerActive else { return }
+        isLlmWorkerActive = true
+
+        Task {
+            while !pendingJobs.isEmpty {
+                let job = pendingJobs.removeFirst()
+                guard llamaTranslator.isModelLoaded else {
+                    updateEntry(id: job.entryId, translated: "", isTranslating: false)
+                    continue
+                }
+                guard entries.contains(where: { $0.id == job.entryId }) else {
+                    continue
+                }
+
+                let historySnapshot = recentContextHistory
+                do {
+                    let finalTranslation = try await llamaTranslator.translateStreaming(
+                        sourceText: job.sourceText,
+                        direction: job.direction,
+                        recentHistory: historySnapshot
+                    ) { [weak self] _, accumulated in
+                        Task { @MainActor in
+                            self?.updateEntry(id: job.entryId, translated: accumulated, isTranslating: true)
+                        }
+                    }
+
+                    updateEntry(id: job.entryId, translated: finalTranslation, isTranslating: false)
+                    if !finalTranslation.isEmpty {
+                        recentContextHistory.append(
+                            ContextPair(
+                                sourceText: job.sourceText,
+                                translatedText: finalTranslation,
+                                direction: job.direction
+                            )
+                        )
+                        if recentContextHistory.count > LlamaTranslator.maxContextPairs {
+                            recentContextHistory.removeFirst(recentContextHistory.count - LlamaTranslator.maxContextPairs)
+                        }
+                    }
+                } catch is CancellationError {
+                    if let existing = entries.first(where: { $0.id == job.entryId }) {
+                        updateEntry(id: job.entryId, translated: existing.translatedText, isTranslating: false)
+                    }
+                } catch {
+                    updateEntry(
+                        id: job.entryId,
+                        translated: "（翻譯失敗：\(error.localizedDescription)）",
+                        isTranslating: false
+                    )
+                }
+            }
+            isLlmWorkerActive = false
+        }
+    }
+
+    private func updateEntry(id: Int64, translated: String, isTranslating: Bool) {
+        guard let idx = entries.lastIndex(where: { $0.id == id }) else { return }
+        entries[idx].translatedText = translated
+        entries[idx].isTranslating = isTranslating
+    }
+}

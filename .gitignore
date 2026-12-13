@@ -1,0 +1,24 @@
+*.iml
+.gradle
+/local.properties
+/.idea/
+.DS_Store
+/build
+/app/build
+/captures
+.externalNativeBuild
+.cxx
+
+# Large model binaries and precompiled AARs (manage via release downloads / scripts)
+app/libs/*.aar
+app/src/main/assets/asr/**/*.onnx
+app/src/main/assets/asr/**/*.txt
+app/src/main/cpp/llama.cpp/
+*.gguf
+
+# iOS generated / third-party downloaded frameworks (built in GitHub Actions)
+ios/ThirdParty/
+ios/build/
+ios/dist/
+ios/*.xcodeproj/
+ios/*.xcworkspace/

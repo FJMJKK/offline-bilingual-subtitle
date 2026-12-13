@@ -1,0 +1,7 @@
+# Place ASR ONNX models here so first launch extracts them to context.filesDir/asr/:
+#   - silero_vad.onnx
+#   - moonshine/preprocess.onnx
+#   - moonshine/encode.int8.onnx
+#   - moonshine/uncached_decode.int8.onnx
+#   - moonshine/cached_decode.int8.onnx
+#   - moonshine/tokens.txt
