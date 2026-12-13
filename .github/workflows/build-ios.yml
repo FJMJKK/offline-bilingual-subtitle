@@ -21,31 +21,61 @@ jobs:
         run: |
           brew install xcodegen cmake
 
-      - name: Cache Sherpa-ONNX iOS XCFrameworks
+      - name: Cache Sherpa-ONNX iOS XCFramework
         id: cache-sherpa
         uses: actions/cache@v4
         with:
           path: ios/ThirdParty/sherpa-onnx
-          key: sherpa-onnx-ios-v2-latest
+          key: sherpa-onnx-ios-static-xcframework-v2
 
-      - name: Download Official Sherpa-ONNX iOS XCFrameworks
+      - name: Download Official Sherpa-ONNX iOS XCFramework
         if: steps.cache-sherpa.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           mkdir -p ios/ThirdParty/sherpa-onnx tmp_sherpa
-          DOWNLOAD_URL=$(curl -s https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/latest \
-            | python3 -c "import sys, json; assets = json.load(sys.stdin)['assets']; urls = [a['browser_download_url'] for a in assets if a['name'].endswith('-ios.tar.bz2')]; print(urls[0])")
-          echo "Downloading Sherpa-ONNX iOS archive: $DOWNLOAD_URL"
-          curl -L "$DOWNLOAD_URL" -o tmp_sherpa/sherpa-ios.tar.bz2
-          tar -xjf tmp_sherpa/sherpa-ios.tar.bz2 -C tmp_sherpa
+
+          # k2-fsa/sherpa-onnx publishes iOS XCFrameworks under the dedicated "xcframework" release tag
+          # (e.g. sherpa-onnx-v2.0.4-ios-static.xcframework.zip, which statically bundles both sherpa-onnx & onnxruntime).
+          curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/tags/xcframework" \
+            -o tmp_sherpa/release.json
+
+          DOWNLOAD_URL=$(python3 - << 'PYEOF'
+          import json, re, sys
+          with open("tmp_sherpa/release.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+          assets = data.get("assets", [])
+          candidates = [
+              a for a in assets
+              if a["name"].endswith("-ios-static.xcframework.zip")
+          ]
+          def ver_key(asset):
+              m = re.search(r"v(\d+)\.(\d+)\.(\d+)", asset["name"])
+              return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+          candidates.sort(key=ver_key)
+          if not candidates:
+              print("ERROR: No -ios-static.xcframework.zip found in xcframework release", file=sys.stderr)
+              sys.exit(1)
+          print(candidates[-1]["browser_download_url"])
+          PYEOF
+          )
+
+          echo "Downloading Sherpa-ONNX iOS XCFramework: $DOWNLOAD_URL"
+          curl -fL "$DOWNLOAD_URL" -o tmp_sherpa/sherpa-ios.zip
+          unzip -q tmp_sherpa/sherpa-ios.zip -d tmp_sherpa
 
           SHERPA_XCF=$(find tmp_sherpa -maxdepth 4 -type d -name "sherpa-onnx.xcframework" | head -n 1)
-          ORT_XCF=$(find tmp_sherpa -maxdepth 5 -type d -name "onnxruntime.xcframework" | head -n 1)
+          if [ -z "$SHERPA_XCF" ]; then
+            echo "ERROR: sherpa-onnx.xcframework not found in downloaded zip"
+            ls -la tmp_sherpa
+            exit 1
+          fi
           echo "Found sherpa-onnx.xcframework: $SHERPA_XCF"
-          echo "Found onnxruntime.xcframework: $ORT_XCF"
-
           cp -R "$SHERPA_XCF" ios/ThirdParty/sherpa-onnx/sherpa-onnx.xcframework
-          cp -R "$ORT_XCF" ios/ThirdParty/sherpa-onnx/onnxruntime.xcframework
 
           # Normalize c-api.h include path so SherpaBridge.mm always finds "sherpa-onnx/c-api/c-api.h"
           C_API_H=$(find ios/ThirdParty/sherpa-onnx/sherpa-onnx.xcframework -name "c-api.h" | head -n 1)
