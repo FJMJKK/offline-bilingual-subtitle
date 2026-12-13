@@ -36,7 +36,7 @@ targets:
           - "$(inherited)"
           - "$(SRCROOT)/ThirdParty/llama/include"
           - "$(SRCROOT)/ThirdParty/sherpa-onnx/include"
-          - "$(SRCROOT)/ThirdParty/sherpa-onnx/sherpa-onnx.xcframework/ios-arm64/Headers"
+          - "$(SRCROOT)/ThirdParty/sherpa-onnx/sherpa-onnx.xcframework/ios-arm64/SherpaOnnxC.framework/Headers"
         LIBRARY_SEARCH_PATHS:
           - "$(inherited)"
           - "$(SRCROOT)/ThirdParty/llama/lib"
@@ -50,8 +50,6 @@ targets:
         CODE_SIGN_IDENTITY: ""
     dependencies:
       - framework: ThirdParty/sherpa-onnx/sherpa-onnx.xcframework
-        embed: false
-      - framework: ThirdParty/sherpa-onnx/onnxruntime.xcframework
         embed: false
       - sdk: Accelerate.framework
       - sdk: AVFoundation.framework
