@@ -51,6 +51,11 @@ targets:
     dependencies:
       - framework: ThirdParty/sherpa-onnx/sherpa-onnx.xcframework
         embed: false
+      # sherpa-onnx ios-static does not bundle ONNX Runtime; link the static onnxruntime.xcframework (downloaded in CI)
+      - framework: ThirdParty/sherpa-onnx/onnxruntime.xcframework
+        embed: false
+      # ONNX Runtime static lib references the CoreML execution provider
+      - sdk: CoreML.framework
       - sdk: Accelerate.framework
       - sdk: AVFoundation.framework
       - sdk: AudioToolbox.framework

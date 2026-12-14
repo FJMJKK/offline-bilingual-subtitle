@@ -8,6 +8,12 @@ on:
       - "ios/**"
       - ".github/workflows/build-ios.yml"
 
+env:
+  # Pinned third-party versions (bump these + they are part of the cache keys)
+  SHERPA_ONNX_VERSION: v2.0.4
+  ONNXRUNTIME_VERSION: 1.28.2
+  LLAMA_CPP_COMMIT: bbad387cf9a58ed19722e3a14ea7bdf35331f067
+
 jobs:
   build-ios-ipa:
     runs-on: macos-15
@@ -21,61 +27,41 @@ jobs:
         run: |
           brew install xcodegen cmake
 
-      - name: Cache Sherpa-ONNX iOS XCFramework
+      - name: Cache Sherpa-ONNX + ONNX Runtime iOS XCFrameworks
         id: cache-sherpa
         uses: actions/cache@v4
         with:
           path: ios/ThirdParty/sherpa-onnx
-          key: sherpa-onnx-ios-static-xcframework-v2
+          key: sherpa-onnx-ios-static-${{ env.SHERPA_ONNX_VERSION }}-ort-${{ env.ONNXRUNTIME_VERSION }}-v3
 
-      - name: Download Official Sherpa-ONNX iOS XCFramework
+      - name: Download Pinned Sherpa-ONNX + ONNX Runtime iOS XCFrameworks
         if: steps.cache-sherpa.outputs.cache-hit != 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           mkdir -p ios/ThirdParty/sherpa-onnx tmp_sherpa
 
-          # k2-fsa/sherpa-onnx publishes iOS XCFrameworks under the dedicated "xcframework" release tag
-          # (e.g. sherpa-onnx-v2.0.4-ios-static.xcframework.zip, which statically bundles both sherpa-onnx & onnxruntime).
-          curl -fsSL \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/tags/xcframework" \
-            -o tmp_sherpa/release.json
+          # sherpa-onnx "-ios-static" xcframework contains ONLY sherpa-onnx itself; ONNX Runtime must be linked
+          # separately. We use the exact static onnxruntime.xcframework that sherpa-onnx's build-ios.sh
+          # (at tag ${SHERPA_ONNX_VERSION}) builds against, from csukuangfj/onnxruntime-libs.
+          SHERPA_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/xcframework/sherpa-onnx-${SHERPA_ONNX_VERSION}-ios-static.xcframework.zip"
+          ORT_URL="https://github.com/csukuangfj/onnxruntime-libs/releases/download/v${ONNXRUNTIME_VERSION}/onnxruntime-ios-static-xcframework-${ONNXRUNTIME_VERSION}.xcframework.zip"
 
-          DOWNLOAD_URL=$(python3 - << 'PYEOF'
-          import json, re, sys
-          with open("tmp_sherpa/release.json", "r", encoding="utf-8") as f:
-              data = json.load(f)
-          assets = data.get("assets", [])
-          candidates = [
-              a for a in assets
-              if a["name"].endswith("-ios-static.xcframework.zip")
-          ]
-          def ver_key(asset):
-              m = re.search(r"v(\d+)\.(\d+)\.(\d+)", asset["name"])
-              return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
-          candidates.sort(key=ver_key)
-          if not candidates:
-              print("ERROR: No -ios-static.xcframework.zip found in xcframework release", file=sys.stderr)
-              sys.exit(1)
-          print(candidates[-1]["browser_download_url"])
-          PYEOF
-          )
+          echo "Downloading $SHERPA_URL"
+          curl -fL "$SHERPA_URL" -o tmp_sherpa/sherpa-ios.zip
+          unzip -q tmp_sherpa/sherpa-ios.zip -d tmp_sherpa/sherpa
+          echo "Downloading $ORT_URL"
+          curl -fL "$ORT_URL" -o tmp_sherpa/ort-ios.zip
+          unzip -q tmp_sherpa/ort-ios.zip -d tmp_sherpa/ort
 
-          echo "Downloading Sherpa-ONNX iOS XCFramework: $DOWNLOAD_URL"
-          curl -fL "$DOWNLOAD_URL" -o tmp_sherpa/sherpa-ios.zip
-          unzip -q tmp_sherpa/sherpa-ios.zip -d tmp_sherpa
-
-          SHERPA_XCF=$(find tmp_sherpa -maxdepth 4 -type d -name "sherpa-onnx.xcframework" | head -n 1)
-          if [ -z "$SHERPA_XCF" ]; then
-            echo "ERROR: sherpa-onnx.xcframework not found in downloaded zip"
-            ls -la tmp_sherpa
+          SHERPA_XCF=$(find tmp_sherpa/sherpa -maxdepth 3 -type d -name "sherpa-onnx.xcframework" | head -n 1)
+          ORT_XCF=$(find tmp_sherpa/ort -maxdepth 3 -type d -name "onnxruntime.xcframework" | head -n 1)
+          if [ -z "$SHERPA_XCF" ] || [ -z "$ORT_XCF" ]; then
+            echo "ERROR: xcframework missing (sherpa='$SHERPA_XCF' ort='$ORT_XCF')"
+            find tmp_sherpa -maxdepth 3
             exit 1
           fi
-          echo "Found sherpa-onnx.xcframework: $SHERPA_XCF"
           cp -R "$SHERPA_XCF" ios/ThirdParty/sherpa-onnx/sherpa-onnx.xcframework
+          cp -R "$ORT_XCF" ios/ThirdParty/sherpa-onnx/onnxruntime.xcframework
 
           # Normalize c-api.h include path so SherpaBridge.mm always finds "sherpa-onnx/c-api/c-api.h"
           C_API_H=$(find ios/ThirdParty/sherpa-onnx/sherpa-onnx.xcframework -name "c-api.h" | head -n 1)
@@ -89,14 +75,18 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ios/ThirdParty/llama
-          key: llama-cpp-ios-arm64-metal-v1
+          key: llama-cpp-ios-arm64-metal-${{ env.LLAMA_CPP_COMMIT }}
 
       - name: Build llama.cpp iOS arm64 Metal Static Library
         if: steps.cache-llama.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git tmp_llama
+          # Pinned to the same llama.cpp commit the Android build uses (app/src/main/cpp/llama.cpp)
+          git init -q tmp_llama
           cd tmp_llama
+          git remote add origin https://github.com/ggml-org/llama.cpp.git
+          git fetch -q --depth 1 origin "$LLAMA_CPP_COMMIT"
+          git checkout -q FETCH_HEAD
 
           cmake -B build-ios-device -G Xcode \
             -DCMAKE_SYSTEM_NAME=iOS \
