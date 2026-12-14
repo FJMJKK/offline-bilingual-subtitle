@@ -6,16 +6,23 @@ struct AsrFinalResult {
 }
 
 /// 第一階段 ASR 引擎（Sherpa-ONNX Silero VAD + 雙模型切換 Moonshine-Medium-EN / SenseVoice-Small）
-/// 執行於獨立高優先權序列佇列，每 0.2 秒刷新即時草稿、0.45 秒無聲停頓定稿輸出。
+/// 執行於獨立高優先權序列佇列，每 0.2 秒刷新即時草稿、0.55 秒無聲停頓定稿輸出。
 final class SherpaAsrEngine {
+
+    /// 除錯開關（預設關閉）：設為 true 後，每個定稿片段（含 pad）會存成 WAV 至 Documents/asr_debug/，
+    /// 可在「檔案」App 取出檢查是否掐頭或句首重複。
+    static let debugDumpSegments = false
+    private static let debugDumpMaxFiles = 200
 
     private static let sampleRate: Int32 = 16000
     private static let draftIntervalSec: TimeInterval = 0.20
     private static let minDraftSamples = Int(16000 * 0.35)
     private static let minDecodeSamples = Int(16000 * 0.15)
-    private static let preRollCapacity = Int(16000 * 0.25)
+    /// 草稿用前導緩衝 0.35 秒（每塊音訊都寫入，永遠是最新音訊，不會過期）。
+    /// 註：定稿不再補前導 —— Silero VAD 段落本身已往前包含句首音訊，再補會造成句首重複。
+    private static let preRollCapacity = Int(16000 * 0.35)
+    private static let padSilenceSamples = Int(16000 * 0.12)
     private static let maxDraftSamples = 16000 * 16
-    private static let silenceAbortDraftSec: TimeInterval = 0.65
 
     private let asrQueue = DispatchQueue(label: "com.bilingual.subtitle.asr", qos: .userInitiated)
     private let bridge = SherpaBridge()
@@ -23,9 +30,11 @@ final class SherpaAsrEngine {
     private var currentMode: TranslationMode = .enToZhPro
     private var preRollBuffer: [Float] = []
     private var activeSpeechBuffer: [Float] = []
+    /// 本句觸發時的前導長度（僅供 log）
+    private var preRollSizeAtStart = 0
+    private var debugDumpCounter = 0
 
     private var inSpeech = false
-    private var silenceStartTime: TimeInterval = 0
     private var lastDraftDecodeTime: TimeInterval = 0
     private var lastDraftSampleCount = 0
     private var lastDraftText = ""
@@ -50,8 +59,8 @@ final class SherpaAsrEngine {
 
                     try self.bridge.configureVad(
                         withModelPath: vadURL.path,
-                        threshold: 0.35,
-                        minSilenceDuration: 0.45,
+                        threshold: 0.28,
+                        minSilenceDuration: 0.55,
                         minSpeechDuration: 0.20,
                         maxSpeechDuration: 15.0
                     )
@@ -139,15 +148,21 @@ final class SherpaAsrEngine {
                 var emittedFinal = false
 
                 while !self.bridge.vadIsEmpty() {
-                    if let segData = self.bridge.vadPopSegmentFloatData(),
-                       let decoded = self.decodeFloatData(segData) {
+                    guard let segData = self.bridge.vadPopSegmentFloatData() else { continue }
+                    let padded = self.padSilence(Self.floats(from: segData))
+                    NSLog("[SherpaAsrEngine] VAD flush segment: segment=%ld activeBuffer=%ld",
+                          padded.count - Self.padSilenceSamples * 2, self.activeSpeechBuffer.count)
+                    self.dumpSegmentIfEnabled(padded, tag: "flush")
+                    let decoded = self.decodeSamples(padded) ?? self.draftFallback()
+                    self.lastDraftText = ""
+                    if let decoded {
                         emittedFinal = true
                         onSentenceFinalized(decoded)
                     }
                 }
 
                 if !emittedFinal && self.activeSpeechBuffer.count >= Self.minDraftSamples {
-                    if let decoded = self.decodeSamples(self.activeSpeechBuffer) {
+                    if let decoded = self.decodeSamples(self.padSilence(self.activeSpeechBuffer)) ?? self.draftFallback() {
                         onSentenceFinalized(decoded)
                     }
                 }
@@ -214,6 +229,7 @@ final class SherpaAsrEngine {
 
         let now = ProcessInfo.processInfo.systemUptime
         var latestSpeechDetected = inSpeech
+        var emittedFinal = false
 
         for chunk in chunks where !chunk.isEmpty {
             chunk.withUnsafeBufferPointer { ptr in
@@ -224,66 +240,53 @@ final class SherpaAsrEngine {
             let speechDetected = bridge.vadIsSpeechDetected()
             latestSpeechDetected = speechDetected
 
-            if speechDetected {
-                if !inSpeech {
-                    inSpeech = true
-                    silenceStartTime = 0
-                    activeSpeechBuffer.removeAll(keepingCapacity: true)
-                    if !preRollBuffer.isEmpty {
-                        activeSpeechBuffer.append(contentsOf: preRollBuffer)
-                    }
+            if speechDetected && !inSpeech {
+                inSpeech = true
+                activeSpeechBuffer.removeAll(keepingCapacity: true)
+                // 前導僅用於草稿顯示（定稿用 Silero 段落本身，已含句首）
+                preRollSizeAtStart = preRollBuffer.count
+                if !preRollBuffer.isEmpty {
+                    activeSpeechBuffer.append(contentsOf: preRollBuffer)
                 }
-                silenceStartTime = 0
-                if activeSpeechBuffer.count + chunk.count <= Self.maxDraftSamples {
-                    activeSpeechBuffer.append(contentsOf: chunk)
-                }
-            } else {
-                if inSpeech {
-                    if activeSpeechBuffer.count + chunk.count <= Self.maxDraftSamples {
-                        activeSpeechBuffer.append(contentsOf: chunk)
+            }
+            if inSpeech && activeSpeechBuffer.count + chunk.count <= Self.maxDraftSamples {
+                activeSpeechBuffer.append(contentsOf: chunk)
+            }
+            // 每塊都寫入前導環形緩衝（不論是否在說話），確保下次觸發時前導永遠是最新音訊
+            appendPreRoll(chunk)
+
+            while !bridge.vadIsEmpty() {
+                if let segData = bridge.vadPopSegmentFloatData() {
+                    let segSamples = Self.floats(from: segData)
+                    let padded = padSilence(segSamples)
+                    NSLog("[SherpaAsrEngine] VAD segment: segment=%ld preRollAtStart=%ld activeBuffer=%ld",
+                          segSamples.count, preRollSizeAtStart, activeSpeechBuffer.count)
+                    dumpSegmentIfEnabled(padded, tag: "seg")
+
+                    let decoded = decodeSamples(padded) ?? draftFallback()
+                    clearDraftStateInternal()
+                    latestSpeechDetected = bridge.vadIsSpeechDetected()
+                    emittedFinal = true
+
+                    if let decoded {
+                        onSentenceFinalized(decoded)
+                    } else {
+                        onDraftUpdated("")
                     }
-                    if silenceStartTime == 0 {
-                        silenceStartTime = now
-                    }
-                } else {
-                    appendPreRoll(chunk)
                 }
             }
         }
 
         onSpeechStateChanged(latestSpeechDetected)
 
-        // 1. 優先處理所有已偵測到 0.45 秒無聲停頓的定稿語音段
-        var emittedFinal = false
-        while !bridge.vadIsEmpty() {
-            if let segData = bridge.vadPopSegmentFloatData() {
-                let decoded = decodeFloatData(segData)
-                clearDraftStateInternal()
-                onSpeechStateChanged(false)
-                emittedFinal = true
-
-                if let decoded {
-                    onSentenceFinalized(decoded)
-                } else {
-                    onDraftUpdated("")
-                }
-            }
-        }
-
         if emittedFinal { return }
 
-        if inSpeech && silenceStartTime > 0 && (now - silenceStartTime) >= Self.silenceAbortDraftSec {
-            clearDraftStateInternal()
-            onDraftUpdated("")
-            return
-        }
-
-        // 2. 每 0.2 秒刷新即時草稿
+        // 每 0.2 秒刷新即時草稿
         if inSpeech &&
             activeSpeechBuffer.count >= Self.minDraftSamples &&
             activeSpeechBuffer.count > lastDraftSampleCount &&
             (now - lastDraftDecodeTime) >= Self.draftIntervalSec {
-            let decoded = decodeSamples(activeSpeechBuffer)
+            let decoded = decodeSamples(padSilence(activeSpeechBuffer))
             lastDraftDecodeTime = ProcessInfo.processInfo.systemUptime
             lastDraftSampleCount = activeSpeechBuffer.count
 
@@ -295,12 +298,58 @@ final class SherpaAsrEngine {
         }
     }
 
-    private func decodeFloatData(_ data: Data) -> AsrFinalResult? {
+    private static func floats(from data: Data) -> [Float] {
         let count = data.count / MemoryLayout<Float>.size
-        guard count >= Self.minDecodeSamples else { return nil }
-        return data.withUnsafeBytes { rawBuf -> AsrFinalResult? in
-            guard let ptr = rawBuf.bindMemory(to: Float.self).baseAddress else { return nil }
-            return decodePointer(ptr, count: count)
+        guard count > 0 else { return [] }
+        return data.withUnsafeBytes { rawBuf -> [Float] in
+            Array(rawBuf.bindMemory(to: Float.self).prefix(count))
+        }
+    }
+
+    /// 防蒸發：定稿重新解碼結果為空時，若畫面上已有草稿文字，直接以草稿作為定稿，
+    /// 不再呼叫 onDraftUpdated("") 讓已顯示的文字消失。
+    private func draftFallback() -> AsrFinalResult? {
+        let draft = lastDraftText
+        guard !draft.isEmpty else { return nil }
+        NSLog("[SherpaAsrEngine] Final decode empty; keeping last draft as final: %@", draft)
+        return AsrFinalResult(text: draft, direction: resolveDirection(mode: currentMode, text: draft, detectedLang: ""))
+    }
+
+    /// 除錯用：將定稿片段（16kHz mono float）存成 16-bit PCM WAV 至 Documents/asr_debug/
+    private func dumpSegmentIfEnabled(_ samples: [Float], tag: String) {
+        guard Self.debugDumpSegments, debugDumpCounter < Self.debugDumpMaxFiles else { return }
+        let fm = FileManager.default
+        let dir = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("asr_debug", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HHmmss_SSS"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        let url = dir.appendingPathComponent("\(formatter.string(from: Date()))_\(tag)_\(debugDumpCounter).wav")
+        debugDumpCounter += 1
+
+        var data = Data()
+        func appendLE<T: FixedWidthInteger>(_ v: T) {
+            withUnsafeBytes(of: v.littleEndian) { data.append(contentsOf: $0) }
+        }
+        let rate = UInt32(Self.sampleRate)
+        let dataBytes = UInt32(samples.count * 2)
+        data.append(contentsOf: Array("RIFF".utf8)); appendLE(UInt32(36) + dataBytes)
+        data.append(contentsOf: Array("WAVE".utf8))
+        data.append(contentsOf: Array("fmt ".utf8)); appendLE(UInt32(16))
+        appendLE(UInt16(1)); appendLE(UInt16(1))              // PCM, mono
+        appendLE(rate); appendLE(rate * 2)                     // sample rate, byte rate
+        appendLE(UInt16(2)); appendLE(UInt16(16))              // block align, bits
+        data.append(contentsOf: Array("data".utf8)); appendLE(dataBytes)
+        data.reserveCapacity(data.count + samples.count * 2)
+        for s in samples {
+            appendLE(Int16(max(-1, min(1, s)) * 32767))
+        }
+        do {
+            try data.write(to: url)
+        } catch {
+            NSLog("[SherpaAsrEngine] Failed to dump debug WAV: %@", error.localizedDescription)
         }
     }
 
@@ -370,10 +419,20 @@ final class SherpaAsrEngine {
 
     private func clearDraftStateInternal() {
         inSpeech = false
-        silenceStartTime = 0
         lastDraftSampleCount = 0
         lastDraftText = ""
+        preRollSizeAtStart = 0
         activeSpeechBuffer.removeAll(keepingCapacity: true)
+    }
+
+    private func padSilence(_ samples: [Float]) -> [Float] {
+        let pad = [Float](repeating: 0, count: Self.padSilenceSamples)
+        var out: [Float] = []
+        out.reserveCapacity(Self.padSilenceSamples * 2 + samples.count)
+        out.append(contentsOf: pad)
+        out.append(contentsOf: samples)
+        out.append(contentsOf: pad)
+        return out
     }
 
     private func resetStateInternal() {

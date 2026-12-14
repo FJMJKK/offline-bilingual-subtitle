@@ -141,6 +141,9 @@ final class AudioCaptureManager {
         }
 
         let count = Int(outputBuffer.frameLength)
+        // 註：Android 對 UNPROCESSED 音源加了 +6dB 增益 + tanh 軟限幅（因關閉 AGC 後電平偏低）。
+        // iOS `.measurement` 模式同樣關閉 AGC，曾考慮比照加增益，但目前刻意不加：
+        // 先在 Android 實機驗證增益對句首收音與雜訊幻覺的影響，再決定是否同步到 iOS。
         let samples = Array(UnsafeBufferPointer(start: channelData, count: count))
 
         var sumSq: Double = 0

@@ -91,7 +91,12 @@ class SubtitleViewModel(application: Application) : AndroidViewModel(application
 
     private val appContext = application.applicationContext
     private val audioCaptureManager = AudioCaptureManager()
-    private val asrEngine = SherpaAsrEngine()
+    private val asrEngine = SherpaAsrEngine().apply {
+        // 除錯：開啟 SherpaAsrEngine.DEBUG_DUMP_SEGMENTS 後，定稿片段存至 filesDir/asr_debug/*.wav
+        if (SherpaAsrEngine.DEBUG_DUMP_SEGMENTS) {
+            debugDumpDir = File(appContext.filesDir, SherpaAsrEngine.DEBUG_DUMP_DIR_NAME)
+        }
+    }
     private val llamaTranslator = LlamaTranslator()
 
     private val entryIdGenerator = AtomicLong(1L)

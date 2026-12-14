@@ -18,6 +18,13 @@ import com.k2fsa.sherpa.onnx.VadModelConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.Closeable
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * 第一階段 ASR 單句定稿結果（含自動偵測或鎖定的翻譯方向）
@@ -33,7 +40,7 @@ data class AsrFinalResult(
  * 行為規格：
  * - CPU 4 執行緒 INT8 模式，同一時間僅常駐當前所選 ASR 模型以節省記憶體
  * - 每 0.2 秒刷新一次上排即時原文草稿（淺灰斜體）
- * - Silero VAD 偵測約 0.45 秒無聲停頓後輸出定稿（白色正體），並判定本句翻譯方向
+ * - Silero VAD 偵測約 0.55 秒無聲停頓後輸出定稿（白色正體），並判定本句翻譯方向
  */
 class SherpaAsrEngine : Closeable {
 
@@ -44,9 +51,23 @@ class SherpaAsrEngine : Closeable {
         private const val DRAFT_INTERVAL_MS = 200L
         private const val MIN_DRAFT_SAMPLES = (SAMPLE_RATE * 0.35f).toInt()
         private const val MIN_DECODE_SAMPLES = (SAMPLE_RATE * 0.15f).toInt()
-        private const val PRE_ROLL_SAMPLES = (SAMPLE_RATE * 0.25f).toInt()
+        /**
+         * 草稿用前導緩衝 0.35 秒（每塊音訊都寫入，永遠是「觸發前最近 0.35 秒」，不會過期）。
+         * 註：定稿不再補前導 —— Silero VAD 段落本身已往前包含約 min_speech + 2 個 window 的句首音訊，
+         * 再補前導會造成句首重複（如 "The the…"）。
+         */
+        private const val PRE_ROLL_SAMPLES = (SAMPLE_RATE * 0.35f).toInt()
+        /** 辨識前補 0.12 秒前後靜音，提升 Moonshine / SenseVoice 句首與句尾完整度 */
+        private const val PAD_SILENCE_SAMPLES = (SAMPLE_RATE * 0.12f).toInt()
         private const val MAX_DRAFT_SAMPLES = SAMPLE_RATE * 16
-        private const val SILENCE_ABORT_DRAFT_MS = 650L
+
+        /**
+         * 除錯開關（預設關閉）：設為 true 後，每個定稿片段（含 pad）會存成 WAV 至 filesDir/asr_debug/，
+         * 可用 `adb pull` 取出檢查是否掐頭或句首重複。需由呼叫端設定 [debugDumpDir]。
+         */
+        const val DEBUG_DUMP_SEGMENTS = false
+        const val DEBUG_DUMP_DIR_NAME = "asr_debug"
+        private const val DEBUG_DUMP_MAX_FILES = 200
 
         private val SPECIAL_TAG_REGEX = Regex("<\\|[^|]+\\|>")
         private val MULTI_SPACE_REGEX = Regex("\\s+")
@@ -60,9 +81,15 @@ class SherpaAsrEngine : Closeable {
 
     private val preRollBuffer = FloatRingBuffer(PRE_ROLL_SAMPLES)
     private val activeSpeechBuffer = FloatSampleBuffer(SAMPLE_RATE * 4)
+    /** 本句觸發時的前導長度（僅供 log） */
+    private var preRollSizeAtStart = 0
+
+    /** 非 null 時將定稿片段存成 WAV（僅除錯；見 [DEBUG_DUMP_SEGMENTS]） */
+    @Volatile
+    var debugDumpDir: File? = null
+    private var debugDumpCounter = 0
 
     private var inSpeech = false
-    private var silenceStartMs = 0L
     private var lastDraftDecodeMs = 0L
     private var lastDraftSampleCount = 0
     private var lastDraftText = ""
@@ -87,8 +114,8 @@ class SherpaAsrEngine : Closeable {
                     val vadConfig = VadModelConfig(
                         sileroVadModelConfig = SileroVadModelConfig(
                             model = paths.sileroVadPath,
-                            threshold = 0.35f,
-                            minSilenceDuration = 0.45f,
+                            threshold = 0.28f,
+                            minSilenceDuration = 0.55f,
                             minSpeechDuration = 0.20f,
                             windowSize = 512,
                             maxSpeechDuration = 15.0f
@@ -160,7 +187,7 @@ class SherpaAsrEngine : Closeable {
     }
 
     /**
-     * 批次餵入錄音塊：更新 VAD、優先輸出已達 0.45 秒停頓的定稿句子，並每 0.2 秒刷新即時草稿
+     * 批次餵入錄音塊：更新 VAD、優先輸出已達 0.55 秒停頓的定稿句子，並每 0.2 秒刷新即時草稿
      */
     fun processAudioChunks(
         chunks: List<FloatArray>,
@@ -174,70 +201,63 @@ class SherpaAsrEngine : Closeable {
 
             val nowMs = SystemClock.elapsedRealtime()
             var latestSpeechDetected = inSpeech
+            var emittedFinal = false
 
+            // 逐塊處理並在每塊後立刻檢查 vad.empty()，避免把「下一句的開頭」和「上一句結尾」混在一起誤刪！
             for (chunk in chunks) {
                 if (chunk.isEmpty()) continue
                 activeVad.acceptWaveform(chunk)
                 val speechDetected = activeVad.isSpeechDetected()
                 latestSpeechDetected = speechDetected
 
-                if (speechDetected) {
-                    if (!inSpeech) {
-                        inSpeech = true
-                        silenceStartMs = 0L
-                        activeSpeechBuffer.clear()
-                        val preRoll = preRollBuffer.snapshot()
-                        if (preRoll.isNotEmpty()) {
-                            activeSpeechBuffer.append(preRoll)
-                        }
-                        Log.d(TAG, "VAD speech started")
+                if (speechDetected && !inSpeech) {
+                    inSpeech = true
+                    activeSpeechBuffer.clear()
+                    // 前導僅用於草稿顯示（定稿用 Silero 段落本身，已含句首）
+                    val preRoll = preRollBuffer.snapshot()
+                    preRollSizeAtStart = preRoll.size
+                    if (preRoll.isNotEmpty()) {
+                        activeSpeechBuffer.append(preRoll)
                     }
-                    silenceStartMs = 0L
-                    if (activeSpeechBuffer.size + chunk.size <= MAX_DRAFT_SAMPLES) {
-                        activeSpeechBuffer.append(chunk)
-                    }
-                } else {
-                    if (inSpeech) {
-                        if (activeSpeechBuffer.size + chunk.size <= MAX_DRAFT_SAMPLES) {
-                            activeSpeechBuffer.append(chunk)
-                        }
-                        if (silenceStartMs == 0L) {
-                            silenceStartMs = nowMs
-                        }
+                    Log.d(TAG, "VAD speech started (preRoll=${preRoll.size} samples)")
+                }
+                if (inSpeech && activeSpeechBuffer.size + chunk.size <= MAX_DRAFT_SAMPLES) {
+                    activeSpeechBuffer.append(chunk)
+                }
+                // 每塊都寫入前導環形緩衝（不論是否在說話），確保下次觸發時前導永遠是最新音訊
+                preRollBuffer.append(chunk)
+
+                // 立刻取出本 chunk 剛觸發的定稿語音段，不吞掉後續 chunk 的新句子開頭
+                while (!activeVad.empty()) {
+                    val segment = activeVad.front()
+                    activeVad.pop()
+
+                    val segmentSamples = segment.samples
+                    val padded = padSilence(segmentSamples)
+                    Log.d(
+                        TAG,
+                        "VAD segment: segment=${segmentSamples.size} preRollAtStart=$preRollSizeAtStart " +
+                            "activeBuffer=${activeSpeechBuffer.size} lastDraft=\"$lastDraftText\""
+                    )
+                    dumpSegmentIfEnabledLocked(padded, "seg")
+
+                    val decoded = decodeSamplesLocked(padded) ?: draftFallbackLocked()
+                    clearDraftStateLocked()
+                    latestSpeechDetected = activeVad.isSpeechDetected()
+                    emittedFinal = true
+
+                    if (decoded != null) {
+                        Log.i(TAG, "ASR finalized [${decoded.direction}]: ${decoded.text}")
+                        onSentenceFinalized(decoded)
                     } else {
-                        preRollBuffer.append(chunk)
+                        onDraftUpdated("")
                     }
                 }
             }
 
             onSpeechStateChanged(latestSpeechDetected)
 
-            // 1. 優先處理所有已偵測到 0.45 秒無聲停頓的完整定稿語音段
-            var emittedFinal = false
-            while (!activeVad.empty()) {
-                val segment = activeVad.front()
-                activeVad.pop()
-
-                val decoded = decodeSamplesLocked(segment.samples)
-                clearDraftStateLocked()
-                onSpeechStateChanged(false)
-                emittedFinal = true
-
-                if (decoded != null) {
-                    Log.i(TAG, "ASR finalized [${decoded.direction}]: ${decoded.text}")
-                    onSentenceFinalized(decoded)
-                } else {
-                    onDraftUpdated("")
-                }
-            }
-
             if (emittedFinal) {
-                return
-            }
-
-            if (inSpeech && silenceStartMs > 0L && nowMs - silenceStartMs >= SILENCE_ABORT_DRAFT_MS) {
-                clearDraftStateLocked()
-                onDraftUpdated("")
                 return
             }
 
@@ -247,7 +267,7 @@ class SherpaAsrEngine : Closeable {
                 activeSpeechBuffer.size > lastDraftSampleCount &&
                 nowMs - lastDraftDecodeMs >= DRAFT_INTERVAL_MS
             ) {
-                val snapshot = activeSpeechBuffer.toFloatArray()
+                val snapshot = padSilence(activeSpeechBuffer.toFloatArray())
                 val decoded = decodeSamplesLocked(snapshot)
                 lastDraftDecodeMs = SystemClock.elapsedRealtime()
                 lastDraftSampleCount = activeSpeechBuffer.size
@@ -277,7 +297,11 @@ class SherpaAsrEngine : Closeable {
                 val segment = activeVad.front()
                 activeVad.pop()
 
-                val decoded = decodeSamplesLocked(segment.samples)
+                val padded = padSilence(segment.samples)
+                Log.d(TAG, "VAD flush segment: segment=${segment.samples.size} activeBuffer=${activeSpeechBuffer.size}")
+                dumpSegmentIfEnabledLocked(padded, "flush")
+                val decoded = decodeSamplesLocked(padded) ?: draftFallbackLocked()
+                lastDraftText = ""
                 if (decoded != null) {
                     emittedFinal = true
                     onSentenceFinalized(decoded)
@@ -285,7 +309,8 @@ class SherpaAsrEngine : Closeable {
             }
 
             if (!emittedFinal && activeSpeechBuffer.size >= MIN_DRAFT_SAMPLES) {
-                val fallback = decodeSamplesLocked(activeSpeechBuffer.toFloatArray())
+                val fallback = decodeSamplesLocked(padSilence(activeSpeechBuffer.toFloatArray()))
+                    ?: draftFallbackLocked()
                 if (fallback != null) {
                     onSentenceFinalized(fallback)
                 }
@@ -384,10 +409,64 @@ class SherpaAsrEngine : Closeable {
 
     private fun clearDraftStateLocked() {
         inSpeech = false
-        silenceStartMs = 0L
         lastDraftSampleCount = 0
         lastDraftText = ""
+        preRollSizeAtStart = 0
         activeSpeechBuffer.clear()
+    }
+
+    /**
+     * 防蒸發：定稿重新解碼結果為空時，若畫面上已有草稿文字，直接以草稿作為定稿，
+     * 不再呼叫 onDraftUpdated("") 讓已顯示的文字消失。
+     */
+    private fun draftFallbackLocked(): AsrFinalResult? {
+        val draft = lastDraftText
+        if (draft.isEmpty()) return null
+        Log.w(TAG, "Final decode empty; keeping last draft as final: $draft")
+        return AsrFinalResult(text = draft, direction = resolveDirection(currentMode, draft, ""))
+    }
+
+    /** 除錯用：將定稿片段（16kHz mono float）存成 16-bit PCM WAV */
+    private fun dumpSegmentIfEnabledLocked(samples: FloatArray, tag: String) {
+        val dir = debugDumpDir ?: return
+        if (debugDumpCounter >= DEBUG_DUMP_MAX_FILES) return
+        try {
+            if (!dir.exists()) dir.mkdirs()
+            val stamp = SimpleDateFormat("HHmmss_SSS", Locale.US).format(Date())
+            val file = File(dir, "${stamp}_${tag}_${debugDumpCounter++}.wav")
+            writeWav16(file, samples, SAMPLE_RATE)
+            Log.d(TAG, "Dumped ${samples.size} samples to ${file.absolutePath}")
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed to dump debug WAV", e)
+        }
+    }
+
+    private fun writeWav16(file: File, samples: FloatArray, sampleRate: Int) {
+        val dataBytes = samples.size * 2
+        val buf = ByteBuffer.allocate(44 + dataBytes).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put("RIFF".toByteArray(Charsets.US_ASCII))
+        buf.putInt(36 + dataBytes)
+        buf.put("WAVE".toByteArray(Charsets.US_ASCII))
+        buf.put("fmt ".toByteArray(Charsets.US_ASCII))
+        buf.putInt(16)
+        buf.putShort(1) // PCM
+        buf.putShort(1) // mono
+        buf.putInt(sampleRate)
+        buf.putInt(sampleRate * 2)
+        buf.putShort(2)
+        buf.putShort(16)
+        buf.put("data".toByteArray(Charsets.US_ASCII))
+        buf.putInt(dataBytes)
+        for (s in samples) {
+            buf.putShort((s.coerceIn(-1f, 1f) * 32767f).toInt().toShort())
+        }
+        FileOutputStream(file).use { it.write(buf.array()) }
+    }
+
+    private fun padSilence(samples: FloatArray): FloatArray {
+        val out = FloatArray(PAD_SILENCE_SAMPLES + samples.size + PAD_SILENCE_SAMPLES)
+        System.arraycopy(samples, 0, out, PAD_SILENCE_SAMPLES, samples.size)
+        return out
     }
 
     private fun resetStateLocked() {

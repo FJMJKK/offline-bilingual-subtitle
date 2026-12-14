@@ -15,6 +15,7 @@ import kotlin.math.abs
 import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.sqrt
+import kotlin.math.tanh
 
 /**
  * 實際成功啟用的麥克風音源類型（供 UI 顯示目前收音狀態）
@@ -61,6 +62,9 @@ class AudioCaptureManager {
 
         /** 即使全部音源皆降級後仍連續 24 個 chunk（約 1.5 秒）全為 0，通知 UI 顯示麥克風無訊號警告 */
         private const val ZERO_CHUNKS_FOR_DEAD_ALERT = 24
+
+        /** 軟限幅起始點（約 -4.4 dBFS），以下完全線性 */
+        private const val SOFT_LIMIT_KNEE = 0.6f
 
         private val SOURCE_CANDIDATES = listOf(
             MediaRecorder.AudioSource.UNPROCESSED to ActiveAudioSource.UNPROCESSED,
@@ -122,14 +126,18 @@ class AudioCaptureManager {
                         break
                     }
 
+                    // UNPROCESSED 關閉硬體 AGC 後在華為機型上原始電平偏低，給予 +6dB (2.0x) 增益避免句首輕音被 Silero VAD 漏接；
+                    // 大音量以 tanh 軟限幅壓縮（小訊號維持線性），避免硬截斷破音
+                    val gain = if (source == ActiveAudioSource.UNPROCESSED) 2.0f else 1.0f
                     val floatChunk = FloatArray(readCount)
                     var sumSq = 0.0
                     var peak = 0f
                     for (i in 0 until readCount) {
-                        val v = shortBuffer[i] * PCM16_SCALE
-                        floatChunk[i] = v
-                        sumSq += v * v
-                        val a = abs(v)
+                        val raw = shortBuffer[i] * PCM16_SCALE
+                        floatChunk[i] = if (gain == 1.0f) raw else softLimit(raw * gain)
+                        // 音量表與靜音偵測使用增益前的原始電平，反映麥克風真實狀態
+                        sumSq += raw * raw
+                        val a = abs(raw)
                         if (a > peak) peak = a
                     }
 
@@ -192,6 +200,18 @@ class AudioCaptureManager {
             Log.i(TAG, "AudioRecord session ended (lastSource=${activeSource?.name})")
         }
     }.flowOn(Dispatchers.IO)
+
+    /**
+     * 軟限幅：|x| <= SOFT_LIMIT_KNEE 時完全線性（增益不變），超過後以 tanh 平滑壓縮，
+     * 輸出永遠落在 (-1, 1) 之內，且在 knee 處連續、斜率為 1。
+     */
+    private fun softLimit(x: Float): Float {
+        val a = abs(x)
+        if (a <= SOFT_LIMIT_KNEE) return x
+        val headroom = 1.0f - SOFT_LIMIT_KNEE
+        val compressed = SOFT_LIMIT_KNEE + headroom * tanh((a - SOFT_LIMIT_KNEE) / headroom)
+        return if (x < 0f) -compressed else compressed
+    }
 
     private fun releaseRecorder(recorder: AudioRecord) {
         try {
