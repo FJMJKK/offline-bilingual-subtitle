@@ -439,15 +439,11 @@ struct BilingualSubtitleView: View {
                     HStack {
                         HStack(spacing: 6) {
                             Circle()
-                                .fill(viewModel.audioMeter.isDeadSilent ? Color.orange : (viewModel.isSpeechDetected ? Color.green : zhColor))
+                                .fill(isMicWarning ? Color.orange : (viewModel.isSpeechDetected ? Color.green : zhColor))
                                 .frame(width: 8, height: 8)
-                            Text(
-                                viewModel.audioMeter.isDeadSilent
-                                    ? "麥克風無輸入訊號（全靜音）"
-                                    : (viewModel.isSpeechDetected ? "偵測到人聲，辨識中…" : "收音中（等待說話）")
-                            )
-                            .font(.caption.weight(.medium))
-                            .foregroundColor(viewModel.audioMeter.isDeadSilent ? .orange : (viewModel.isSpeechDetected ? enColor : draftColor))
+                            Text(listeningStatusText)
+                                .font(.caption.weight(.medium))
+                                .foregroundColor(isMicWarning ? .orange : (viewModel.isSpeechDetected ? enColor : draftColor))
                         }
                         Spacer()
                         Text("\(viewModel.activeAudioModeLabel) \(Int(viewModel.audioMeter.db)) dB")
@@ -492,6 +488,20 @@ struct BilingualSubtitleView: View {
             .padding(.vertical, 14)
         }
         .background(barColor)
+    }
+
+    private var isMicWarning: Bool {
+        viewModel.isAudioInterrupted || viewModel.audioMeter.isDeadSilent
+    }
+
+    private var listeningStatusText: String {
+        if viewModel.isAudioInterrupted {
+            return "收音被來電／Siri 中斷，結束後自動恢復"
+        }
+        if viewModel.audioMeter.isDeadSilent {
+            return "麥克風無輸入訊號（全靜音）"
+        }
+        return viewModel.isSpeechDetected ? "偵測到人聲，辨識中…" : "收音中（等待說話）"
     }
 }
 

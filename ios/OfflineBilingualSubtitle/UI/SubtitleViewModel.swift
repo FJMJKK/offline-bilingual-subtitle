@@ -31,6 +31,8 @@ final class SubtitleViewModel: ObservableObject {
     @Published var activeLlmModelName: String? = nil
 
     @Published var isListening: Bool = false
+    /// 收音被系統中斷（來電、Siri、鬧鐘），中斷結束後自動恢復
+    @Published var isAudioInterrupted: Bool = false
     @Published var activeAudioModeLabel: String = ""
     @Published var audioMeter: AudioMeterState = AudioMeterState()
     @Published var isSpeechDetected: Bool = false
@@ -53,6 +55,11 @@ final class SubtitleViewModel: ObservableObject {
     private var pendingJobs: [TranslationJob] = []
     private var isLlmWorkerActive = false
     private var recentContextHistory: [ContextPair] = []
+
+    /// App 在背景：iOS 不允許背景 App 使用 Metal GPU，翻譯佇列須暫停
+    private var isInBackground = false
+    /// 進入背景時正在收音，回到前景後自動恢復
+    private var resumeListeningOnForeground = false
 
     var canStartListening: Bool {
         if case .ready = asrState { return true }
@@ -276,9 +283,15 @@ final class SubtitleViewModel: ObservableObject {
                     Task { @MainActor in
                         self?.audioMeter = meter
                     }
+                },
+                onEvent: { [weak self] event in
+                    Task { @MainActor in
+                        self?.handleCaptureEvent(event)
+                    }
                 }
             )
             activeAudioModeLabel = audioManager.activeSessionModeLabel
+            isAudioInterrupted = false
             isListening = true
             UIApplication.shared.isIdleTimerDisabled = true // 啟用螢幕常亮
         } catch {
@@ -292,10 +305,16 @@ final class SubtitleViewModel: ObservableObject {
         guard isListening else { return }
         audioManager.stopCapture()
         isListening = false
+        isAudioInterrupted = false
         isSpeechDetected = false
         audioMeter = AudioMeterState()
         UIApplication.shared.isIdleTimerDisabled = false
 
+        await flushPendingSpeech()
+    }
+
+    /// 將 VAD 內尚未定稿的語音解碼輸出，並清空草稿
+    private func flushPendingSpeech() async {
         await asrEngine.flushRemaining(
             onDraftCleared: { [weak self] in
                 Task { @MainActor in self?.currentDraftText = "" }
@@ -304,6 +323,55 @@ final class SubtitleViewModel: ObservableObject {
                 Task { @MainActor in self?.handleFinalizedSentence(result) }
             }
         )
+    }
+
+    private func handleCaptureEvent(_ event: AudioCaptureEvent) {
+        guard isListening else { return }
+        switch event {
+        case .interrupted:
+            isAudioInterrupted = true
+            isSpeechDetected = false
+            audioMeter = AudioMeterState()
+            // 中斷可能持續數分鐘（例如通話）：先把已收到的語音定稿，恢復後從新句子開始
+            Task { await flushPendingSpeech() }
+        case .resumed:
+            isAudioInterrupted = false
+            activeAudioModeLabel = audioManager.activeSessionModeLabel
+        case .failed(let error):
+            Task {
+                await stopListeningInternal()
+                errorBanner = "收音中斷後無法自動恢復：\(error.localizedDescription)。請再按一次「開始即時字幕」"
+            }
+        }
+    }
+
+    /// 前後台切換：iOS 不允許背景 App 使用 Metal GPU，一般 App 也不能在背景持續收音。
+    /// 進入背景時暫停收音（先把已收到的語音定稿）與翻譯佇列；回到前景後自動恢復。
+    func handleScenePhaseChange(_ phase: ScenePhase) {
+        switch phase {
+        case .background:
+            guard !isInBackground else { return }
+            isInBackground = true
+            // 正在翻譯的句子會被取消並放回佇列，回到前景後重新翻譯
+            llamaTranslator.cancelCurrentTranslation()
+            if isListening {
+                resumeListeningOnForeground = true
+                Task { await stopListeningInternal() }
+            }
+        case .active:
+            let returningFromBackground = isInBackground
+            isInBackground = false
+            pumpTranslationQueueIfNeeded()
+            if returningFromBackground && resumeListeningOnForeground {
+                resumeListeningOnForeground = false
+                requestMicrophonePermissionAndStart()
+            } else if isListening {
+                // 例如 Siri／控制中心關閉後：若系統沒送出中斷結束通知導致收音停住，嘗試恢復
+                audioManager.recoverIfNeeded()
+            }
+        default:
+            break
+        }
     }
 
     func clearSubtitles() {
@@ -377,11 +445,11 @@ final class SubtitleViewModel: ObservableObject {
 
     /// 單執行緒循序翻譯排程：逐句送入 LlamaTranslator 的序列佇列，並更新前 1~2 句上下文語境
     private func pumpTranslationQueueIfNeeded() {
-        guard !isLlmWorkerActive else { return }
+        guard !isLlmWorkerActive, !isInBackground else { return }
         isLlmWorkerActive = true
 
         Task {
-            while !pendingJobs.isEmpty {
+            while !pendingJobs.isEmpty && !isInBackground {
                 let job = pendingJobs.removeFirst()
                 guard llamaTranslator.isModelLoaded else {
                     updateEntry(id: job.entryId, translated: "", isTranslating: false)
@@ -416,16 +484,24 @@ final class SubtitleViewModel: ObservableObject {
                             recentContextHistory.removeFirst(recentContextHistory.count - LlamaTranslator.maxContextPairs)
                         }
                     }
-                } catch is CancellationError {
-                    if let existing = entries.first(where: { $0.id == job.entryId }) {
-                        updateEntry(id: job.entryId, translated: existing.translatedText, isTranslating: false)
-                    }
                 } catch {
-                    updateEntry(
-                        id: job.entryId,
-                        translated: "（翻譯失敗：\(error.localizedDescription)）",
-                        isTranslating: false
-                    )
+                    if isInBackground || UIApplication.shared.applicationState == .background {
+                        // iOS 不允許背景使用 Metal GPU：被中止（取消或 GPU 失敗）的這句放回佇列，回到前景後重新翻譯
+                        updateEntry(id: job.entryId, translated: "", isTranslating: true)
+                        pendingJobs.insert(job, at: 0)
+                        break
+                    }
+                    if error is CancellationError {
+                        if let existing = entries.first(where: { $0.id == job.entryId }) {
+                            updateEntry(id: job.entryId, translated: existing.translatedText, isTranslating: false)
+                        }
+                    } else {
+                        updateEntry(
+                            id: job.entryId,
+                            translated: "（翻譯失敗：\(error.localizedDescription)）",
+                            isTranslating: false
+                        )
+                    }
                 }
             }
             isLlmWorkerActive = false
