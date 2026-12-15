@@ -12,10 +12,10 @@ settings:
     CLANG_CXX_LANGUAGE_STANDARD: "gnu++17"
     CLANG_CXX_LIBRARY: "libc++"
     ENABLE_BITCODE: NO
-    TARGETED_DEVICE_FAMILY: "1,2"
+    TARGETED_DEVICE_FAMILY: "1"
     IPHONEOS_DEPLOYMENT_TARGET: "16.0"
-    MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "1.1.0"
+    CURRENT_PROJECT_VERSION: "2"
 
 targets:
   OfflineBilingualSubtitle:
@@ -31,6 +31,10 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.bilingual.subtitle
         PRODUCT_NAME: OfflineBilingualSubtitle
         INFOPLIST_FILE: OfflineBilingualSubtitle/Info.plist
+        # 僅針對 iPhone（iPad 仍可用相容模式執行）。須設在 target 層級：
+        # XcodeGen 的 iOS 平台預設會在 target 層級寫入 '1,2'，覆蓋專案層級設定
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_OBJC_BRIDGING_HEADER: OfflineBilingualSubtitle/Bridging/OfflineBilingualSubtitle-Bridging-Header.h
         HEADER_SEARCH_PATHS:
           - "$(inherited)"
