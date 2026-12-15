@@ -1,5 +1,7 @@
 # Offline Bilingual Subtitle (Android / HarmonyOS 4.2)
 
+> **iPhone（iOS）版本**在 `ios/` 目錄，編譯與安裝方式見 [ios/README_IOS.md](ios/README_IOS.md)。
+
 100% 本地離線即時英中雙語字幕 Android App，針對 **HUAWEI Pura 70 Ultra（Kirin 9010 / ARMv9 / 16GB RAM）** 最佳化。
 
 ## 建置前置準備（本專案已配置完成 Gradle 與 CMake，請補齊外部二進位檔與原始碼）
