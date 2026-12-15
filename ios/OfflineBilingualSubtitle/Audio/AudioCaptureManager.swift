@@ -11,12 +11,23 @@ enum AudioCaptureEvent {
     case failed(Error)
 }
 
+/// 收音來源：正式版是麥克風；Debug 版可改用音檔做自動測試
+protocol AudioInput: AnyObject {
+    func startCapture(
+        onAudioChunk: @escaping ([Float]) -> Void,
+        onMeterUpdated: @escaping (AudioMeterState) -> Void,
+        onEvent: @escaping (AudioCaptureEvent) -> Void
+    ) throws
+    func stopCapture()
+    func recoverIfNeeded()
+}
+
 /// iOS 即時音訊採集管理器（AVAudioEngine + AVAudioConverter）：
 /// - 優先啟用 AVAudioSession `.measurement` 模式（等同 Android UNPROCESSED，關閉通話降噪以提升桌面收音）
 /// - 若裝置拒絕 `.measurement` 自動降級 `.default`
 /// - 即時重採樣為 16000 Hz / Mono / Float32 PCM，並回傳即時 dB 音量與靜音狀態
 /// - 來電／Siri 中斷結束、插拔耳機（硬體格式改變）、媒體服務重置後，依當下硬體格式重建 tap 並自動恢復收音
-final class AudioCaptureManager {
+final class AudioCaptureManager: AudioInput {
 
     static let targetSampleRate: Double = 16000.0
 
@@ -32,8 +43,6 @@ final class AudioCaptureManager {
     private var onMeterUpdated: ((AudioMeterState) -> Void)?
     private var onEvent: ((AudioCaptureEvent) -> Void)?
     private var observers: [NSObjectProtocol] = []
-
-    private(set) var activeSessionModeLabel: String = "MEASUREMENT"
 
     init() {
         let center = NotificationCenter.default
@@ -114,14 +123,12 @@ final class AudioCaptureManager {
                 mode: .measurement,
                 options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers]
             )
-            activeSessionModeLabel = "MEASUREMENT"
         } catch {
             try session.setCategory(
                 .playAndRecord,
                 mode: .default,
                 options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers]
             )
-            activeSessionModeLabel = "DEFAULT"
         }
 
         try? session.setPreferredSampleRate(Self.targetSampleRate)

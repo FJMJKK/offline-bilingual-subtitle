@@ -1,0 +1,3 @@
+/* 主畫面與「檔案」App 裡顯示的名稱 */
+"CFBundleDisplayName" = "離線雙語字幕";
+"NSMicrophoneUsageDescription" = "需要麥克風來產生即時字幕。語音辨識和翻譯全程在 iPhone 上執行，聲音不會離開手機。";

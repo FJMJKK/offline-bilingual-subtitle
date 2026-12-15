@@ -1,56 +1,105 @@
 import AVFoundation
+import Combine
 import Foundation
 import SwiftUI
 import UIKit
 
-enum EngineLoadState: Equatable {
+/// 語音辨識狀態（只存狀態，文字在顯示時依 App 語言產生，切換語言後立即跟著變）
+enum AsrStatus: Equatable {
     case idle
-    case loading(String)
-    case ready(String)
-    case missingModel(String)
-    case error(String)
+    case loading
+    case ready
+    case missingVad
+    case missingEngine
+    case failed(AppFailure)
+}
+
+/// 翻譯模型狀態
+enum LlmStatus: Equatable {
+    case idle
+    case loading(model: String)
+    case ready(model: String)
+    case missing
+    case allTooLarge(count: Int)
+    case notEnoughMemory(model: String, needBytes: Int64)
+    case failed(AppFailure)
+}
+
+/// 可關閉的提示
+enum Notice: Equatable {
+    case micDenied
+    case micNeeded
+    case speechNotReady
+    case cannotStartListening(AppFailure)
+    case cannotResumeListening(AppFailure)
+    case notEnoughMemory(model: String, needBytes: Int64)
+    case importFailed(AppFailure)
+}
+
+enum Toast: Equatable {
+    case copiedTranscript
+    case importedAndLoaded(String)
+}
+
+/// 收音音量（每 64ms 更新一次）。獨立成一個物件，只有音量條會跟著重畫，整個字幕頁不必每 64ms 重算
+@MainActor
+final class AudioLevelMonitor: ObservableObject {
+    @Published var meter = AudioMeterState()
 }
 
 private struct TranslationJob {
     let entryId: Int64
-    let sourceText: String
     let direction: TranslationDirection
 }
 
 @MainActor
 final class SubtitleViewModel: ObservableObject {
-
-    @Published var activeMode: TranslationMode = .enToZhPro
-    @Published var hasVadModel: Bool = false
-    @Published var hasMoonshineModel: Bool = false
-    @Published var hasSenseVoiceModel: Bool = false
-
-    @Published var asrState: EngineLoadState = .idle
-    @Published var llmState: EngineLoadState = .idle
-    @Published var availableLlmModels: [URL] = []
-    @Published var activeLlmModelName: String? = nil
-
-    @Published var isListening: Bool = false
-    /// 收音被系統中斷（來電、Siri、鬧鐘），中斷結束後自動恢復
-    @Published var isAudioInterrupted: Bool = false
-    @Published var activeAudioModeLabel: String = ""
-    @Published var audioMeter: AudioMeterState = AudioMeterState()
-    @Published var isSpeechDetected: Bool = false
-
-    @Published var currentDraftText: String = ""
-    @Published var entries: [SubtitleEntry] = []
-    @Published var errorBanner: String? = nil
-    @Published var toastMessage: String? = nil
-
+    let settings: AppSettings
     let memoryProfile = DeviceMemoryProfile.current
+    let level = AudioLevelMonitor()
+
+    @Published private(set) var activeMode: TranslationMode?
+    @Published private(set) var hasVadModel = false
+    @Published private(set) var hasMoonshineModel = false
+    @Published private(set) var hasSenseVoiceModel = false
+
+    @Published private(set) var asrStatus: AsrStatus = .idle
+    @Published private(set) var llmStatus: LlmStatus = .idle
+    @Published private(set) var availableLlmModels: [URL] = []
+    @Published private(set) var activeLlmModelName: String?
+    @Published private(set) var importingModelName: String?
+
+    @Published private(set) var isListening = false
+    /// 收音被系統中斷（來電、Siri、鬧鐘），中斷結束後自動恢復
+    @Published private(set) var isAudioInterrupted = false
+    /// 麥克風一直收到全靜音（例如被其他 App 佔用）
+    @Published private(set) var isMicSilent = false
+
+    /// 即時草稿（已轉成「譯文」設定的簡繁）
+    @Published private(set) var draftText = ""
+    @Published private(set) var entries: [SubtitleEntry] = []
+    @Published var notice: Notice?
+    @Published private(set) var toast: Toast?
 
     private let storage = ModelStorageManager.shared
-    private let audioManager = AudioCaptureManager()
+    private let converter = ChineseConverter.shared
+    private let audioInput: AudioInput
+    /// Debug 版用音檔代替麥克風（自動化測試），不需要麥克風權限
+    private let usesTestAudio: Bool
     private let asrEngine = SherpaAsrEngine()
     private let llamaTranslator = LlamaTranslator()
 
     private var cachedBundle: AsrModelBundle?
     private var nextEntryId: Int64 = 1
+    private var draftRaw = ""
+    /// 目前畫面上的中文用字；設定改了之後，詞庫載好才換過去
+    private var appliedScript: ChineseScript
+    private var settingsObserver: AnyCancellable?
+    private var asrLoadGeneration = 0
+    private var llmLoadGeneration = 0
+    /// 切換模式前正在收音：新模式載入後自動接著收音
+    private var resumeListeningAfterLoad = false
+    private var toastTask: Task<Void, Never>?
 
     private var pendingJobs: [TranslationJob] = []
     private var isLlmWorkerActive = false
@@ -61,105 +110,173 @@ final class SubtitleViewModel: ObservableObject {
     /// 進入背景時正在收音，回到前景後自動恢復
     private var resumeListeningOnForeground = false
 
-    var canStartListening: Bool {
-        if case .ready = asrState { return true }
-        return false
+    var canStartListening: Bool { asrStatus == .ready }
+    var hasTranscript: Bool { !entries.isEmpty }
+
+    /// 翻譯模型已就緒或載入中：新的句子會排進翻譯佇列
+    var isTranslationAvailable: Bool {
+        switch llmStatus {
+        case .ready, .loading: return true
+        default: return false
+        }
     }
 
-    var hasTranscript: Bool {
-        !entries.isEmpty
-    }
+    init(settings: AppSettings) {
+        self.settings = settings
+        appliedScript = settings.chineseScript
+        #if DEBUG
+        if let input = FileAudioInput.fromLaunchArguments() {
+            audioInput = input
+            usesTestAudio = true
+        } else {
+            audioInput = AudioCaptureManager()
+            usesTestAudio = false
+        }
+        #else
+        audioInput = AudioCaptureManager()
+        usesTestAudio = false
+        #endif
 
-    init() {
-        storage.ensureDirectoryStructure()
+        converter.preload(appliedScript)
+        let s = settings.strings
+        storage.writeReadmeIfNeeded(
+            fileName: s.readmeFileName,
+            body: s.readmeBody,
+            knownFileNames: [Strings.zhHant, Strings.zhHans, Strings.en].map(\.readmeFileName)
+        )
+        // objectWillChange 在值改變「之前」送出，排到下一輪主執行緒再讀，才拿得到新值
+        settingsObserver = settings.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.applySettings() }
         refreshAndInitializeAll()
     }
 
-    func isModeModelAvailable(_ mode: TranslationMode) -> Bool {
-        switch mode.backend {
-        case .moonshineEn: return hasMoonshineModel
-        case .senseVoice: return hasSenseVoiceModel
+    // MARK: - 設定
+
+    private func applySettings() {
+        let script = settings.chineseScript
+        if script != appliedScript {
+            converter.preload(script) { [weak self] in
+                Task { @MainActor in self?.applyScript(script) }
+            }
+        }
+        syncModeWithSettings()
+    }
+
+    private func applyScript(_ script: ChineseScript) {
+        guard script == settings.chineseScript, script != appliedScript else { return }
+        appliedScript = script
+        for index in entries.indices {
+            entries[index].source = display(entries[index].sourceRaw)
+            entries[index].translation = display(entries[index].translationRaw)
+        }
+        draftText = display(draftRaw)
+    }
+
+    private func display(_ raw: String) -> String {
+        converter.convert(raw, to: appliedScript)
+    }
+
+    /// 翻譯方向或英文辨識方式改了：換成對應的模式（收音中會自動接著收）
+    private func syncModeWithSettings() {
+        guard let bundle = cachedBundle, bundle.hasVad,
+              let desired = resolvedMode(for: bundle),
+              desired != activeMode else { return }
+        if isListening { resumeListeningAfterLoad = true }
+        activeMode = desired
+        Task {
+            await stopListeningInternal()
+            await loadAsr(mode: desired, bundle: bundle)
         }
     }
 
+    private func resolvedMode(for bundle: AsrModelBundle) -> TranslationMode? {
+        TranslationMode.resolve(
+            direction: settings.direction,
+            recognition: settings.englishRecognition,
+            hasMoonshine: bundle.hasMoonshine,
+            hasSenseVoice: bundle.hasSenseVoice
+        )
+    }
+
+    /// 方向是否能用（中文與自動需要 SenseVoice；英文有 Moonshine 或 SenseVoice 其一即可）
+    func isDirectionAvailable(_ direction: TranslationDirectionPreference) -> Bool {
+        switch direction {
+        case .enToZh: return hasMoonshineModel || hasSenseVoiceModel
+        case .zhToEn, .auto: return hasSenseVoiceModel
+        }
+    }
+
+    /// 交換中英方向（自動模式下不適用）
+    func swapDirection() {
+        switch activeMode?.direction ?? settings.direction {
+        case .zhToEn: settings.direction = .enToZh
+        case .enToZh: settings.direction = .zhToEn
+        case .auto: break
+        }
+    }
+
+    // MARK: - 模型
+
     func refreshAndInitializeAll() {
+        Task { await scanAndLoadAsr() }
+        Task { await scanAndLoadDefaultLlm() }
+    }
+
+    /// 「重新掃描模型」：模型沒變就不重載，避免打斷收音
+    func rescanModels() {
         Task {
             await scanAndLoadAsr()
-        }
-        Task {
             await scanAndLoadDefaultLlm()
         }
     }
 
-    func scanAndLoadAsr() async {
-        asrState = .loading("正在掃描「檔案」App 中的 ASR 模型…")
+    private func scanAndLoadAsr() async {
         let bundle = storage.scanAsrModels()
+        let unchanged = cachedBundle.map {
+            $0.hasVad == bundle.hasVad && $0.hasMoonshine == bundle.hasMoonshine && $0.hasSenseVoice == bundle.hasSenseVoice
+        } ?? false
         cachedBundle = bundle
         hasVadModel = bundle.hasVad
         hasMoonshineModel = bundle.hasMoonshine
         hasSenseVoiceModel = bundle.hasSenseVoice
 
-        if !bundle.hasVad {
-            asrState = .missingModel("請透過「檔案」App 將 silero_vad.onnx 放入「我的 iPhone/離線雙語字幕/asr/」")
+        guard bundle.hasVad, let mode = resolvedMode(for: bundle) else {
+            asrLoadGeneration += 1
+            resumeListeningAfterLoad = false
+            await stopListeningInternal()
+            activeMode = nil
+            asrStatus = bundle.hasVad ? .missingEngine : .missingVad
             return
         }
-
-        if !bundle.hasMoonshine && !bundle.hasSenseVoice {
-            asrState = .missingModel("請將 moonshine/ 或 sensevoice/ 模型放入「我的 iPhone/離線雙語字幕/asr/」")
-            return
-        }
-
-        let initialMode: TranslationMode = bundle.hasMoonshine ? .enToZhPro : .autoBidirectional
-        activeMode = initialMode
-        await loadAsrForMode(initialMode, bundle: bundle, resumeListening: false)
+        if unchanged && mode == activeMode && asrStatus == .ready { return }
+        if isListening { resumeListeningAfterLoad = true }
+        await stopListeningInternal()
+        activeMode = mode
+        await loadAsr(mode: mode, bundle: bundle)
     }
 
-    func selectTranslationMode(_ mode: TranslationMode) {
-        if mode == activeMode, case .ready = asrState { return }
-        guard let bundle = cachedBundle else {
-            errorBanner = "請先放入 ASR 模型後點右上角重新掃描"
-            return
-        }
-        guard isModeModelAvailable(mode) else {
-            errorBanner = switch mode.backend {
-            case .senseVoice:
-                "此模式需要 SenseVoice-Small：請將 model.int8.onnx 與 tokens.txt 放入「我的 iPhone/離線雙語字幕/asr/sensevoice/」"
-            case .moonshineEn:
-                "找不到 Moonshine-Medium-EN：請確認「我的 iPhone/離線雙語字幕/asr/moonshine/」5 個檔案完整"
-            }
-            return
-        }
-
-        let wasListening = isListening
-        Task {
-            if wasListening {
-                await stopListeningInternal()
-            }
-            activeMode = mode
-            errorBanner = nil
-            await loadAsrForMode(mode, bundle: bundle, resumeListening: wasListening)
-        }
-    }
-
-    private func loadAsrForMode(_ mode: TranslationMode, bundle: AsrModelBundle, resumeListening: Bool) async {
-        let label = mode.backend == .moonshineEn
-            ? "Moonshine-Medium-EN"
-            : "SenseVoice-Small (\(mode.senseVoiceLanguage))"
-        asrState = .loading("正在載入 \(label)…")
-        currentDraftText = ""
-
+    private func loadAsr(mode: TranslationMode, bundle: AsrModelBundle) async {
+        asrLoadGeneration += 1
+        let generation = asrLoadGeneration
+        asrStatus = .loading
+        setDraft("")
         do {
             try await asrEngine.initialize(bundle: bundle, mode: mode)
-            asrState = .ready("\(label) + Silero VAD")
-            if resumeListening {
+            guard generation == asrLoadGeneration else { return }
+            asrStatus = .ready
+            if resumeListeningAfterLoad {
+                resumeListeningAfterLoad = false
                 startListening()
             }
         } catch {
-            asrState = .error("ASR 載入失敗：\(error.localizedDescription)")
+            guard generation == asrLoadGeneration else { return }
+            resumeListeningAfterLoad = false
+            asrStatus = .failed(AppFailure(error))
         }
     }
 
-    func scanAndLoadDefaultLlm() async {
+    private func scanAndLoadDefaultLlm() async {
         let models = storage.scanLlmModels()
         availableLlmModels = models
         // 只從放得進本機 App 記憶體上限的模型中挑選，避免載入後被 iOS 強制關閉
@@ -176,17 +293,20 @@ final class SubtitleViewModel: ObservableObject {
                 ?? loadable.first
         }
 
-        guard let target = preferred else {
-            activeLlmModelName = nil
-            if models.isEmpty {
-                llmState = .missingModel("請匯入 .gguf 模型（8GB 以上機型建議 Qwen3-1.7B-Q4_K_M.gguf，8GB 以下建議 Qwen3-0.6B-Q4_K_M.gguf）")
-            } else {
-                let budget = DeviceMemoryProfile.gbText(memoryProfile.appMemoryBudgetBytes)
-                llmState = .missingModel("找到 \(models.count) 個 .gguf，但都超出 iOS 給本 App 的記憶體上限（約 \(budget)），請匯入較小的模型，例如 Qwen3-1.7B-Q4_K_M.gguf")
-            }
+        // 已載入的模型仍在清單上就不重載（重新掃描不該讓翻譯中斷好幾秒）
+        if llamaTranslator.isModelLoaded, let active = activeLlmModelName,
+           models.contains(where: { $0.lastPathComponent == active }) {
+            llmStatus = .ready(model: active)
             return
         }
 
+        guard let target = preferred else {
+            llmLoadGeneration += 1
+            activeLlmModelName = nil
+            llmStatus = models.isEmpty ? .missing : .allTooLarge(count: models.count)
+            stopQueuedTranslations()
+            return
+        }
         await loadLlmModel(at: target)
     }
 
@@ -198,51 +318,60 @@ final class SubtitleViewModel: ObservableObject {
     func loadLlmModel(at url: URL) async {
         let fileBytes = storage.fileSize(of: url)
         guard memoryProfile.canLoadLlm(modelFileBytes: fileBytes) else {
-            let need = DeviceMemoryProfile.gbText(memoryProfile.requiredBytesForLlm(modelFileBytes: fileBytes))
-            let budget = DeviceMemoryProfile.gbText(memoryProfile.appMemoryBudgetBytes)
-            let message = "記憶體不足：\(url.lastPathComponent) 連同語音辨識約需 \(need)，超過 iOS 給本 App 的上限（約 \(budget)），載入會被系統強制關閉。請改用較小的模型，例如 Qwen3-1.7B-Q4_K_M。"
+            let need = memoryProfile.requiredBytesForLlm(modelFileBytes: fileBytes)
             availableLlmModels = storage.scanLlmModels()
             if llamaTranslator.isModelLoaded, let active = activeLlmModelName {
                 // 目前的模型仍可正常翻譯，只提示不切換
-                llmState = .ready(active)
-                errorBanner = message
+                llmStatus = .ready(model: active)
+                notice = .notEnoughMemory(model: url.lastPathComponent, needBytes: need)
             } else {
-                llmState = .error(message)
+                llmStatus = .notEnoughMemory(model: url.lastPathComponent, needBytes: need)
+                stopQueuedTranslations()
             }
             return
         }
 
+        llmLoadGeneration += 1
+        let generation = llmLoadGeneration
         llamaTranslator.cancelCurrentTranslation()
-        llmState = .loading("正在以 Metal GPU 載入 \(url.lastPathComponent)…")
-        errorBanner = nil
-
+        llmStatus = .loading(model: url.lastPathComponent)
         do {
             try await llamaTranslator.loadModel(at: url, config: .adaptiveDefault())
+            guard generation == llmLoadGeneration else { return }
             availableLlmModels = storage.scanLlmModels()
             activeLlmModelName = url.lastPathComponent
-            llmState = .ready(url.lastPathComponent)
+            llmStatus = .ready(model: url.lastPathComponent)
+            // 「先顯示原文，載入完成後自動補上翻譯」：把還沒翻的句子排進佇列
+            queueUntranslatedEntries()
+            pumpTranslationQueueIfNeeded()
         } catch {
+            guard generation == llmLoadGeneration else { return }
             activeLlmModelName = nil
-            llmState = .error("LLM 載入失敗：\(error.localizedDescription)")
+            llmStatus = .failed(AppFailure(error))
+            stopQueuedTranslations()
         }
     }
 
     func importLlmModel(from url: URL) {
+        importingModelName = url.lastPathComponent
         Task {
-            llmState = .loading("正在匯入 \(url.lastPathComponent)…")
             do {
                 let dest = try await Task.detached(priority: .userInitiated) {
                     try ModelStorageManager.shared.importLlmModel(from: url)
                 }.value
+                importingModelName = nil
                 await loadLlmModel(at: dest)
                 if activeLlmModelName == dest.lastPathComponent {
-                    showToast("已匯入並載入 \(dest.lastPathComponent)")
+                    showToast(.importedAndLoaded(dest.lastPathComponent))
                 }
             } catch {
-                llmState = .error("模型匯入失敗：\(error.localizedDescription)")
+                importingModelName = nil
+                notice = .importFailed(AppFailure(error))
             }
         }
     }
+
+    // MARK: - 收音
 
     func toggleListening() {
         if isListening {
@@ -253,6 +382,10 @@ final class SubtitleViewModel: ObservableObject {
     }
 
     private func requestMicrophonePermissionAndStart() {
+        if usesTestAudio {
+            startListening()
+            return
+        }
         let session = AVAudioSession.sharedInstance()
         switch session.recordPermission {
         case .granted:
@@ -263,12 +396,12 @@ final class SubtitleViewModel: ObservableObject {
                     if granted {
                         self?.startListening()
                     } else {
-                        self?.errorBanner = "需要麥克風權限才能使用即時字幕，請至 iPhone「設定 → 隱私權 → 麥克風」開啟"
+                        self?.notice = .micNeeded
                     }
                 }
             }
         case .denied:
-            errorBanner = "麥克風權限已被拒絕，請至 iPhone「設定 → 離線雙語字幕」開啟麥克風"
+            notice = .micDenied
         @unknown default:
             break
         }
@@ -276,68 +409,58 @@ final class SubtitleViewModel: ObservableObject {
 
     private func startListening() {
         guard !isListening else { return }
-        guard asrEngine.isInitialized else {
-            errorBanner = "ASR 引擎尚未準備完成，請先確認模型檔案"
+        guard asrEngine.isInitialized, asrStatus == .ready else {
+            notice = .speechNotReady
             return
         }
 
         asrEngine.resetSession()
-        errorBanner = nil
-        currentDraftText = ""
-        isSpeechDetected = false
+        notice = nil
+        setDraft("")
 
         do {
-            try audioManager.startCapture(
+            try audioInput.startCapture(
                 onAudioChunk: { [weak self] chunk in
                     guard let self else { return }
                     self.asrEngine.enqueueAudioChunk(
                         chunk,
-                        onSpeechStateChanged: { [weak self] speaking in
-                            Task { @MainActor in
-                                self?.isSpeechDetected = speaking
-                            }
-                        },
+                        onSpeechStateChanged: { _ in },
                         onDraftUpdated: { [weak self] draft in
-                            Task { @MainActor in
-                                self?.currentDraftText = draft
-                            }
+                            Task { @MainActor in self?.setDraft(draft) }
                         },
                         onSentenceFinalized: { [weak self] result in
-                            Task { @MainActor in
-                                self?.handleFinalizedSentence(result)
-                            }
+                            Task { @MainActor in self?.handleFinalizedSentence(result) }
                         }
                     )
                 },
                 onMeterUpdated: { [weak self] meter in
                     Task { @MainActor in
-                        self?.audioMeter = meter
+                        guard let self else { return }
+                        self.level.meter = meter
+                        if self.isMicSilent != meter.isDeadSilent { self.isMicSilent = meter.isDeadSilent }
                     }
                 },
                 onEvent: { [weak self] event in
-                    Task { @MainActor in
-                        self?.handleCaptureEvent(event)
-                    }
+                    Task { @MainActor in self?.handleCaptureEvent(event) }
                 }
             )
-            activeAudioModeLabel = audioManager.activeSessionModeLabel
             isAudioInterrupted = false
             isListening = true
-            UIApplication.shared.isIdleTimerDisabled = true // 啟用螢幕常亮
+            UIApplication.shared.isIdleTimerDisabled = true // 收音時螢幕常亮
         } catch {
             isListening = false
             UIApplication.shared.isIdleTimerDisabled = false
-            errorBanner = "錄音啟動失敗：\(error.localizedDescription)"
+            notice = .cannotStartListening(AppFailure(error))
         }
     }
 
     private func stopListeningInternal() async {
         guard isListening else { return }
-        audioManager.stopCapture()
+        audioInput.stopCapture()
         isListening = false
         isAudioInterrupted = false
-        isSpeechDetected = false
-        audioMeter = AudioMeterState()
+        isMicSilent = false
+        level.meter = AudioMeterState()
         UIApplication.shared.isIdleTimerDisabled = false
 
         await flushPendingSpeech()
@@ -347,7 +470,7 @@ final class SubtitleViewModel: ObservableObject {
     private func flushPendingSpeech() async {
         await asrEngine.flushRemaining(
             onDraftCleared: { [weak self] in
-                Task { @MainActor in self?.currentDraftText = "" }
+                Task { @MainActor in self?.setDraft("") }
             },
             onSentenceFinalized: { [weak self] result in
                 Task { @MainActor in self?.handleFinalizedSentence(result) }
@@ -360,17 +483,15 @@ final class SubtitleViewModel: ObservableObject {
         switch event {
         case .interrupted:
             isAudioInterrupted = true
-            isSpeechDetected = false
-            audioMeter = AudioMeterState()
+            level.meter = AudioMeterState()
             // 中斷可能持續數分鐘（例如通話）：先把已收到的語音定稿，恢復後從新句子開始
             Task { await flushPendingSpeech() }
         case .resumed:
             isAudioInterrupted = false
-            activeAudioModeLabel = audioManager.activeSessionModeLabel
         case .failed(let error):
             Task {
                 await stopListeningInternal()
-                errorBanner = "收音中斷後無法自動恢復：\(error.localizedDescription)。請再按一次「開始即時字幕」"
+                notice = .cannotResumeListening(AppFailure(error))
             }
         }
     }
@@ -397,54 +518,61 @@ final class SubtitleViewModel: ObservableObject {
                 requestMicrophonePermissionAndStart()
             } else if isListening {
                 // 例如 Siri／控制中心關閉後：若系統沒送出中斷結束通知導致收音停住，嘗試恢復
-                audioManager.recoverIfNeeded()
+                audioInput.recoverIfNeeded()
             }
         default:
             break
         }
     }
 
+    // MARK: - 字幕與逐字稿
+
     func clearSubtitles() {
         llamaTranslator.cancelCurrentTranslation()
         pendingJobs.removeAll()
         recentContextHistory.removeAll()
         asrEngine.resetSession()
-        currentDraftText = ""
+        setDraft("")
         entries.removeAll()
-        errorBanner = nil
+        notice = nil
     }
 
-    func copyFullTranscriptToClipboard() {
-        let text = buildFormattedTranscript()
-        guard !text.isEmpty else { return }
-        UIPasteboard.general.string = text
-        showToast("已複製完整雙語逐字稿")
-    }
-
-    func buildFormattedTranscript() -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
+    /// 雙語逐字稿（用畫面上的文字與目前的 App 語言）
+    func transcriptText() -> String {
+        let s = settings.strings
         return entries.map { entry in
-            let time = formatter.string(from: entry.timestamp)
-            switch entry.direction {
-            case .enToZh:
-                let zh = entry.translatedText.isEmpty ? "（尚未翻譯）" : entry.translatedText
-                return "[\(time)] (\(entry.direction.badge))\nEN: \(entry.sourceText)\nZH: \(zh)"
-            case .zhToEn:
-                let en = entry.translatedText.isEmpty ? "(Not translated)" : entry.translatedText
-                return "[\(time)] (\(entry.direction.badge))\nZH: \(entry.sourceText)\nEN: \(en)"
-            }
+            let translation = entry.translation.isEmpty ? s.notTranslatedYet : entry.translation
+            let time = Self.timeFormatter.string(from: entry.timestamp)
+            return "[\(time)] \(entry.direction.badge(s))\n\(entry.source)\n\(translation)"
         }.joined(separator: "\n\n")
     }
 
-    func showToast(_ message: String) {
-        toastMessage = message
-        Task {
+    func copyTranscriptToClipboard() {
+        guard hasTranscript else { return }
+        UIPasteboard.general.string = transcriptText()
+        showToast(.copiedTranscript)
+    }
+
+    private static let timeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+
+    func showToast(_ toast: Toast) {
+        self.toast = toast
+        toastTask?.cancel()
+        toastTask = Task {
             try? await Task.sleep(nanoseconds: 2_200_000_000)
-            if toastMessage == message {
-                toastMessage = nil
-            }
+            guard !Task.isCancelled else { return }
+            self.toast = nil
         }
+    }
+
+    private func setDraft(_ raw: String) {
+        draftRaw = raw
+        draftText = display(raw)
     }
 
     private func handleFinalizedSentence(_ result: AsrFinalResult) {
@@ -453,94 +581,130 @@ final class SubtitleViewModel: ObservableObject {
 
         let id = nextEntryId
         nextEntryId += 1
-
-        let shouldTranslate = llamaTranslator.isModelLoaded
-        let entry = SubtitleEntry(
+        let willTranslate = isTranslationAvailable
+        setDraft("")
+        entries.append(SubtitleEntry(
             id: id,
-            sourceText: cleaned,
-            translatedText: "",
+            sourceRaw: cleaned,
+            source: display(cleaned),
             direction: result.direction,
-            isFinalized: true,
-            isTranslating: shouldTranslate
-        )
-
-        currentDraftText = ""
-        entries.append(entry)
-
-        if shouldTranslate {
-            pendingJobs.append(TranslationJob(entryId: id, sourceText: cleaned, direction: result.direction))
+            isTranslating: willTranslate
+        ))
+        if willTranslate {
+            pendingJobs.append(TranslationJob(entryId: id, direction: result.direction))
             pumpTranslationQueueIfNeeded()
         }
     }
 
-    /// 單執行緒循序翻譯排程：逐句送入 LlamaTranslator 的序列佇列，並更新前 1~2 句上下文語境
+    // MARK: - 翻譯佇列
+
+    private func queueUntranslatedEntries() {
+        let queued = Set(pendingJobs.map(\.entryId))
+        for index in entries.indices
+        where entries[index].translationRaw.isEmpty && entries[index].failure == nil && !queued.contains(entries[index].id) {
+            entries[index].isTranslating = true
+            pendingJobs.append(TranslationJob(entryId: entries[index].id, direction: entries[index].direction))
+        }
+    }
+
+    /// 翻譯模型沒了（缺檔、載入失敗）：排隊中的句子不再顯示「翻譯中」
+    private func stopQueuedTranslations() {
+        let queued = Set(pendingJobs.map(\.entryId))
+        pendingJobs.removeAll()
+        for index in entries.indices where queued.contains(entries[index].id) {
+            entries[index].isTranslating = false
+        }
+    }
+
+    /// 單執行緒循序翻譯：逐句送入 LlamaTranslator 的序列佇列，並帶入前 1~2 句當上下文
     private func pumpTranslationQueueIfNeeded() {
-        guard !isLlmWorkerActive, !isInBackground else { return }
+        guard !isLlmWorkerActive, !isInBackground, case .ready = llmStatus else { return }
         isLlmWorkerActive = true
 
         Task {
             while !pendingJobs.isEmpty && !isInBackground {
+                guard case .ready = llmStatus, llamaTranslator.isModelLoaded else { break }
                 let job = pendingJobs.removeFirst()
-                guard llamaTranslator.isModelLoaded else {
-                    updateEntry(id: job.entryId, translated: "", isTranslating: false)
-                    continue
-                }
-                guard entries.contains(where: { $0.id == job.entryId }) else {
-                    continue
-                }
+                guard let entry = entries.first(where: { $0.id == job.entryId }) else { continue }
 
-                let historySnapshot = recentContextHistory
+                let script = appliedScript
+                // 上下文與要翻的中文都換成目前的簡繁，提示詞前後一致
+                let history = recentContextHistory.map {
+                    ContextPair(
+                        sourceText: converter.convert($0.sourceText, to: script),
+                        translatedText: converter.convert($0.translatedText, to: script),
+                        direction: $0.direction
+                    )
+                }
+                let sourceText = converter.convert(entry.sourceRaw, to: script)
                 do {
                     let finalTranslation = try await llamaTranslator.translateStreaming(
-                        sourceText: job.sourceText,
+                        sourceText: sourceText,
                         direction: job.direction,
-                        recentHistory: historySnapshot
-                    ) { [weak self] _, accumulated in
-                        Task { @MainActor in
-                            self?.updateEntry(id: job.entryId, translated: accumulated, isTranslating: true)
-                        }
+                        script: script,
+                        recentHistory: history
+                    ) { _, accumulated in
+                        Task { @MainActor in self.setStreamingTranslation(id: job.entryId, raw: accumulated) }
                     }
-
-                    updateEntry(id: job.entryId, translated: finalTranslation, isTranslating: false)
+                    finishTranslation(id: job.entryId, raw: finalTranslation)
                     if !finalTranslation.isEmpty {
-                        recentContextHistory.append(
-                            ContextPair(
-                                sourceText: job.sourceText,
-                                translatedText: finalTranslation,
-                                direction: job.direction
-                            )
-                        )
+                        recentContextHistory.append(ContextPair(
+                            sourceText: entry.sourceRaw,
+                            translatedText: finalTranslation,
+                            direction: job.direction
+                        ))
                         if recentContextHistory.count > LlamaTranslator.maxContextPairs {
                             recentContextHistory.removeFirst(recentContextHistory.count - LlamaTranslator.maxContextPairs)
                         }
                     }
                 } catch {
-                    if isInBackground || UIApplication.shared.applicationState == .background {
-                        // iOS 不允許背景使用 Metal GPU：被中止（取消或 GPU 失敗）的這句放回佇列，回到前景後重新翻譯
-                        updateEntry(id: job.entryId, translated: "", isTranslating: true)
+                    let interruptedByBackground = isInBackground || UIApplication.shared.applicationState == .background
+                    let interruptedByModelSwitch: Bool = if case .loading = llmStatus { true } else { false }
+                    if interruptedByBackground || interruptedByModelSwitch {
+                        // 背景不能用 Metal GPU、或正在換翻譯模型：這句放回佇列，之後重新翻譯
+                        resetTranslation(id: job.entryId)
                         pendingJobs.insert(job, at: 0)
                         break
                     }
                     if error is CancellationError {
-                        if let existing = entries.first(where: { $0.id == job.entryId }) {
-                            updateEntry(id: job.entryId, translated: existing.translatedText, isTranslating: false)
-                        }
+                        finishTranslation(id: job.entryId, raw: nil)
                     } else {
-                        updateEntry(
-                            id: job.entryId,
-                            translated: "（翻譯失敗：\(error.localizedDescription)）",
-                            isTranslating: false
-                        )
+                        failTranslation(id: job.entryId, failure: AppFailure(error))
                     }
                 }
             }
             isLlmWorkerActive = false
+            // 換模型期間跳出迴圈的句子：模型就緒後由 loadLlmModel 重新啟動佇列
         }
     }
 
-    private func updateEntry(id: Int64, translated: String, isTranslating: Bool) {
-        guard let idx = entries.lastIndex(where: { $0.id == id }) else { return }
-        entries[idx].translatedText = translated
-        entries[idx].isTranslating = isTranslating
+    /// 串流中的部分譯文；該句已完成（最後結果已寫入）就忽略遲到的更新
+    private func setStreamingTranslation(id: Int64, raw: String) {
+        guard let index = entries.lastIndex(where: { $0.id == id }), entries[index].isTranslating else { return }
+        entries[index].translationRaw = raw
+        entries[index].translation = display(raw)
+    }
+
+    /// raw 為 nil 表示保留已有的部分譯文（例如被清除或取消）
+    private func finishTranslation(id: Int64, raw: String?) {
+        guard let index = entries.lastIndex(where: { $0.id == id }) else { return }
+        if let raw {
+            entries[index].translationRaw = raw
+            entries[index].translation = display(raw)
+        }
+        entries[index].isTranslating = false
+    }
+
+    private func resetTranslation(id: Int64) {
+        guard let index = entries.lastIndex(where: { $0.id == id }) else { return }
+        entries[index].translationRaw = ""
+        entries[index].translation = ""
+        entries[index].isTranslating = true
+    }
+
+    private func failTranslation(id: Int64, failure: AppFailure) {
+        guard let index = entries.lastIndex(where: { $0.id == id }) else { return }
+        entries[index].isTranslating = false
+        entries[index].failure = failure
     }
 }

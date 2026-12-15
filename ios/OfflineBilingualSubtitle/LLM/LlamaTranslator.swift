@@ -33,13 +33,44 @@ final class LlamaTranslator {
 
     static let maxContextPairs = 2
 
-    private static let systemPromptEnToZh =
-        "你是專業即時口譯員。請將英文口語直接翻譯成自然流暢的台灣繁體中文。" +
-        "只輸出翻譯結果，絕對不要加任何解釋、引號或標點以外的符號。/no_think"
+    /// 提示詞依「譯文」用字分成簡體、繁體兩套：模型照提示詞的寫法輸出，簡體使用者才不會拿到繁體譯文
+    struct PromptText {
+        let systemEnToZh: String
+        let systemZhToEn: String
+        let contextHeader: String
+        let englishLabel: String
+        let chineseLabel: String
+        let translateEnglish: String
+        let translateChinese: String
 
-    private static let systemPromptZhToEn =
-        "你是專業即時口譯員。請將中文口語直接翻譯成自然道地的英文。" +
-        "只輸出英文翻譯結果，絕對不要加任何解釋、引號或標點以外的符號。/no_think"
+        static func `for`(_ script: ChineseScript) -> PromptText {
+            script == .hans ? .hans : .hant
+        }
+
+        static let hant = PromptText(
+            systemEnToZh: "你是專業即時口譯員。請將英文口語直接翻譯成自然流暢的台灣繁體中文。" +
+                "只輸出翻譯結果，絕對不要加任何解釋、引號或標點以外的符號。/no_think",
+            systemZhToEn: "你是專業即時口譯員。請將中文口語直接翻譯成自然道地的英文。" +
+                "只輸出英文翻譯結果，絕對不要加任何解釋、引號或標點以外的符號。/no_think",
+            contextHeader: "前文參考：",
+            englishLabel: "英文：",
+            chineseLabel: "中文：",
+            translateEnglish: "請翻譯這句英文：",
+            translateChinese: "請翻譯這句中文："
+        )
+
+        static let hans = PromptText(
+            systemEnToZh: "你是专业即时口译员。请将英文口语直接翻译成自然流畅的简体中文。" +
+                "只输出翻译结果，绝对不要加任何解释、引号或标点以外的符号。/no_think",
+            systemZhToEn: "你是专业即时口译员。请将中文口语直接翻译成自然地道的英文。" +
+                "只输出英文翻译结果，绝对不要加任何解释、引号或标点以外的符号。/no_think",
+            contextHeader: "前文参考：",
+            englishLabel: "英文：",
+            chineseLabel: "中文：",
+            translateEnglish: "请翻译这句英文：",
+            translateChinese: "请翻译这句中文："
+        )
+    }
 
     private let llmQueue = DispatchQueue(label: "com.bilingual.subtitle.LLMThread", qos: .userInitiated)
     private let bridge = LlamaBridge()
@@ -50,12 +81,15 @@ final class LlamaTranslator {
         bridge.isLoaded
     }
 
+    /// recentHistory 的中文須已轉成 script 的寫法，提示詞前後才一致
     static func buildTranslationPrompt(
         sourceText: String,
         direction: TranslationDirection,
+        script: ChineseScript,
         recentHistory: [ContextPair] = [],
         prefillEmptyThink: Bool = true
     ) -> String {
+        let text = PromptText.for(script)
         let cleanedCurrent = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
         let validHistory = recentHistory
             .filter { !$0.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
@@ -63,22 +97,22 @@ final class LlamaTranslator {
             .suffix(maxContextPairs)
 
         let systemPrompt: String = switch direction {
-        case .enToZh: systemPromptEnToZh
-        case .zhToEn: systemPromptZhToEn
+        case .enToZh: text.systemEnToZh
+        case .zhToEn: text.systemZhToEn
         }
 
         var userContent = ""
         if !validHistory.isEmpty {
-            userContent += "前文參考：\n"
+            userContent += "\(text.contextHeader)\n"
             for (index, pair) in validHistory.enumerated() {
                 if index > 0 { userContent += "\n" }
+                let source = pair.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let translated = pair.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
                 switch pair.direction {
                 case .enToZh:
-                    userContent += "英文：\(pair.sourceText.trimmingCharacters(in: .whitespacesAndNewlines))\n"
-                    userContent += "中文：\(pair.translatedText.trimmingCharacters(in: .whitespacesAndNewlines))"
+                    userContent += "\(text.englishLabel)\(source)\n\(text.chineseLabel)\(translated)"
                 case .zhToEn:
-                    userContent += "中文：\(pair.sourceText.trimmingCharacters(in: .whitespacesAndNewlines))\n"
-                    userContent += "英文：\(pair.translatedText.trimmingCharacters(in: .whitespacesAndNewlines))"
+                    userContent += "\(text.chineseLabel)\(source)\n\(text.englishLabel)\(translated)"
                 }
             }
             userContent += "\n\n"
@@ -86,9 +120,9 @@ final class LlamaTranslator {
 
         switch direction {
         case .enToZh:
-            userContent += "請翻譯這句英文：\n\(cleanedCurrent)"
+            userContent += "\(text.translateEnglish)\n\(cleanedCurrent)"
         case .zhToEn:
-            userContent += "請翻譯這句中文：\n\(cleanedCurrent)"
+            userContent += "\(text.translateChinese)\n\(cleanedCurrent)"
         }
         if prefillEmptyThink {
             userContent += " /no_think"
@@ -124,6 +158,7 @@ final class LlamaTranslator {
     func translateStreaming(
         sourceText: String,
         direction: TranslationDirection,
+        script: ChineseScript,
         recentHistory: [ContextPair],
         onToken: @escaping (_ delta: String, _ accumulated: String) -> Void
     ) async throws -> String {
@@ -144,6 +179,7 @@ final class LlamaTranslator {
                 let prompt = Self.buildTranslationPrompt(
                     sourceText: cleaned,
                     direction: direction,
+                    script: script,
                     recentHistory: recentHistory,
                     prefillEmptyThink: self.isQwen3Model
                 )

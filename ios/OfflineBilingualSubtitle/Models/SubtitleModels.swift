@@ -5,10 +5,10 @@ enum TranslationDirection: String, Codable, Hashable {
     case enToZh
     case zhToEn
 
-    var badge: String {
+    func badge(_ s: Strings) -> String {
         switch self {
-        case .enToZh: return "EN → 繁中"
-        case .zhToEn: return "中 → EN"
+        case .enToZh: return s.badgeEnToZh
+        case .zhToEn: return s.badgeZhToEn
         }
     }
 }
@@ -26,21 +26,34 @@ enum TranslationMode: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    var shortLabel: String {
+    /// 畫面上顯示的翻譯方向
+    var direction: TranslationDirectionPreference {
         switch self {
-        case .enToZhPro: return "英→繁中 專業"
-        case .enToZhFast: return "英→繁中 極速"
-        case .zhToEn: return "中→英"
-        case .autoBidirectional: return "中英自動"
+        case .enToZhPro, .enToZhFast: return .enToZh
+        case .zhToEn: return .zhToEn
+        case .autoBidirectional: return .auto
         }
     }
 
-    var description: String {
-        switch self {
-        case .enToZhPro: return "Moonshine-Medium-EN 高精度英文辨識 → 台灣繁體中文"
-        case .enToZhFast: return "SenseVoice-Small 鎖定英文極速辨識 → 台灣繁體中文"
-        case .zhToEn: return "SenseVoice-Small 中文（含中英夾雜）→ 自然道地英文"
-        case .autoBidirectional: return "SenseVoice-Small 自動偵測語種，中英面對面雙向互譯"
+    /// 依使用者設定與手機上有的模型決定實際模式；連一種都用不了時回傳 nil。
+    /// - 英文：準確優先且有 Moonshine 時用 Moonshine，否則用 SenseVoice（沒有 SenseVoice 才退回 Moonshine）
+    /// - 中文、自動：需要 SenseVoice；沒有時只能退回英文（Moonshine）
+    static func resolve(
+        direction: TranslationDirectionPreference,
+        recognition: EnglishRecognitionPreference,
+        hasMoonshine: Bool,
+        hasSenseVoice: Bool
+    ) -> TranslationMode? {
+        switch direction {
+        case .enToZh:
+            if hasMoonshine && (recognition == .accuracy || !hasSenseVoice) { return .enToZhPro }
+            return hasSenseVoice ? .enToZhFast : nil
+        case .zhToEn:
+            if hasSenseVoice { return .zhToEn }
+            return hasMoonshine ? .enToZhPro : nil
+        case .auto:
+            if hasSenseVoice { return .autoBidirectional }
+            return hasMoonshine ? .enToZhPro : nil
         }
     }
 
@@ -67,13 +80,16 @@ struct ContextPair: Hashable {
     let direction: TranslationDirection
 }
 
-struct SubtitleEntry: Identifiable, Hashable {
+/// 一句字幕。`*Raw` 是辨識／翻譯的原始輸出；`source`、`translation` 是依「譯文」設定轉好簡繁、直接顯示的文字
+struct SubtitleEntry: Identifiable, Equatable {
     let id: Int64
-    let sourceText: String
-    var translatedText: String = ""
+    let sourceRaw: String
+    var translationRaw: String = ""
+    var source: String
+    var translation: String = ""
     let direction: TranslationDirection
-    var isFinalized: Bool = true
     var isTranslating: Bool = false
+    var failure: AppFailure? = nil
     let timestamp: Date = Date()
 }
 
@@ -139,12 +155,5 @@ struct DeviceMemoryProfile {
 
     static func gbText(_ bytes: Int64) -> String {
         String(format: "%.1f GB", Double(bytes) / (1024.0 * 1024.0 * 1024.0))
-    }
-
-    var summaryLabel: String {
-        let ramText = "\(Int(physicalRamGB.rounded(.up)))GB RAM"
-        return isCompactMemoryDevice
-            ? "Metal GPU · 省記憶體模式 (\(ramText))"
-            : "Metal GPU · 旗艦模式 (\(ramText))"
     }
 }

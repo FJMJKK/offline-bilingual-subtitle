@@ -1,0 +1,3 @@
+/* App name on the Home Screen and in the Files app */
+"CFBundleDisplayName" = "Offline Captions";
+"NSMicrophoneUsageDescription" = "The microphone is used to make live captions. Speech recognition and translation run entirely on your iPhone; audio never leaves the device.";

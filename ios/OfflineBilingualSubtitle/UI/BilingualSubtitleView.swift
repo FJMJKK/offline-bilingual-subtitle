@@ -1,608 +1,986 @@
 import SwiftUI
-import UniformTypeIdentifiers
+import UIKit
 
+/// 字幕首頁：上方選翻譯方向，中間是雙語字幕（新的在下面），下方是麥克風與字級、逐字稿
 struct BilingualSubtitleView: View {
     @ObservedObject var viewModel: SubtitleViewModel
+    @EnvironmentObject private var settings: AppSettings
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
-    @State private var showModelSheet = false
-    @State private var showFileImporter = false
-    @State private var autoScrollEnabled = true
+    @State private var showSettings = false
+    @State private var showImporter = false
+    @State private var showClearConfirm = false
+    @State private var followLatest = true
 
-    private let bgColor = Color(red: 13/255, green: 15/255, blue: 20/255)
-    private let barColor = Color(red: 17/255, green: 21/255, blue: 30/255)
-    private let cardColor = Color(red: 21/255, green: 26/255, blue: 36/255)
-    private let dividerColor = Color(red: 35/255, green: 42/255, blue: 56/255)
-    private let zhColor = Color(red: 125/255, green: 211/255, blue: 252/255)
-    private let enColor = Color(red: 134/255, green: 239/255, blue: 172/255)
-    private let draftColor = Color(red: 154/255, green: 164/255, blue: 178/255)
+    private var s: Strings { settings.strings }
+    private var isLandscape: Bool { verticalSizeClass == .compact }
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            bgColor.ignoresSafeArea()
+            Theme.background.ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                topBar
-                modeSelectorBar
-                statusBanners
-                subtitleListArea
-                bottomControlBar
+            if isLandscape {
+                landscapeLayout
+            } else {
+                portraitLayout
             }
 
-            if let toast = viewModel.toastMessage {
-                Text(toast)
-                    .font(.footnote.weight(.medium))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(Color.black.opacity(0.85), in: Capsule())
-                    .padding(.bottom, 104)
+            if let toast = viewModel.toast {
+                ToastView(text: toastText(toast))
+                    .padding(.bottom, isLandscape ? 16 : 132)
                     .transition(.opacity)
             }
         }
-        .sheet(isPresented: $showModelSheet) {
-            ModelManagerSheet(
-                viewModel: viewModel,
-                onImportLlm: {
-                    showModelSheet = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                        showFileImporter = true
-                    }
-                }
-            )
+        .animation(.easeOut(duration: 0.2), value: viewModel.toast)
+        .foregroundColor(Theme.textPrimary)
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+        .chineseTypesetting(settings.uiLanguage.locale)
+        .onChange(of: viewModel.toast) { toast in
+            if let toast { UIAccessibility.post(notification: .announcement, argument: toastText(toast)) }
         }
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.data, .item],
-            allowsMultipleSelection: false
-        ) { result in
-            if case .success(let urls) = result, let first = urls.first {
-                viewModel.importLlmModel(from: first)
+        .sheet(isPresented: $showSettings) {
+            SettingsView(viewModel: viewModel)
+                .environmentObject(settings)
+                .environment(\.locale, settings.uiLanguage.locale)
+        }
+        .fileImporter(isPresented: $showImporter, allowedContentTypes: [.data, .item], allowsMultipleSelection: false) { result in
+            if case .success(let urls) = result, let url = urls.first {
+                viewModel.importLlmModel(from: url)
             }
+        }
+        .confirmationDialog(s.clearConfirmTitle, isPresented: $showClearConfirm, titleVisibility: .visible) {
+            Button(s.clearCaptions, role: .destructive) {
+                viewModel.clearSubtitles()
+                followLatest = true
+            }
+            Button(s.cancel, role: .cancel) {}
+        } message: {
+            Text(s.clearConfirmMessage)
         }
     }
 
-    // MARK: - Top Bar
+    // MARK: - 版面
 
-    private var topBar: some View {
+    private var portraitLayout: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("離線即時雙語字幕")
-                        .font(.headline.bold())
-                        .foregroundColor(.white)
-                    Text(topBarSubtitle)
-                        .font(.caption)
-                        .foregroundColor(Color(white: 0.62))
-                        .lineLimit(1)
-                }
-                Spacer()
-
-                Button {
-                    showModelSheet = true
-                } label: {
-                    Image(systemName: "cpu")
-                        .font(.system(size: 17))
-                        .foregroundColor(.white.opacity(0.85))
-                        .frame(width: 34, height: 34)
-                }
-
-                Button {
-                    viewModel.copyFullTranscriptToClipboard()
-                } label: {
-                    Image(systemName: "doc.on.doc")
-                        .font(.system(size: 16))
-                        .foregroundColor(viewModel.hasTranscript ? .white.opacity(0.85) : .gray.opacity(0.4))
-                        .frame(width: 34, height: 34)
-                }
-                .disabled(!viewModel.hasTranscript)
-
-                if viewModel.hasTranscript {
-                    ShareLink(item: viewModel.buildFormattedTranscript()) {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 16))
-                            .foregroundColor(.white.opacity(0.85))
-                            .frame(width: 34, height: 34)
-                    }
-                } else {
-                    Image(systemName: "square.and.arrow.up")
-                        .font(.system(size: 16))
-                        .foregroundColor(.gray.opacity(0.4))
-                        .frame(width: 34, height: 34)
-                }
-
-                Button {
-                    viewModel.clearSubtitles()
-                    autoScrollEnabled = true
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 16))
-                        .foregroundColor((viewModel.hasTranscript || !viewModel.currentDraftText.isEmpty) ? .white.opacity(0.85) : .gray.opacity(0.4))
-                        .frame(width: 34, height: 34)
-                }
-                .disabled(!viewModel.hasTranscript && viewModel.currentDraftText.isEmpty)
+                Text(s.appTitle)
+                    .font(.title3.weight(.bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .accessibilityAddTraits(.isHeader)
+                OfflineBadge(text: s.offlineBadge)
+                Spacer(minLength: 8)
+                settingsButton
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(barColor)
+            .padding(.leading, 20)
+            .padding(.trailing, 8)
+            .padding(.top, 4)
 
-            dividerColor.frame(height: 1)
-        }
-    }
+            DirectionCard(viewModel: viewModel, s: s)
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
 
-    private var topBarSubtitle: String {
-        var parts: [String] = []
-        switch viewModel.llmState {
-        case .ready(let name): parts.append(name)
-        case .loading: parts.append("LLM 載入中")
-        case .missingModel: parts.append("未匯入 GGUF")
-        case .error: parts.append("LLM 錯誤")
-        case .idle: parts.append("準備中")
-        }
-        parts.append(viewModel.memoryProfile.summaryLabel)
-        return parts.joined(separator: " · ")
-    }
+            bannerStack
+                .padding(.horizontal, 16)
 
-    // MARK: - 4-Mode Selector Bar
+            captionArea(showIllustration: true)
 
-    private var modeSelectorBar: some View {
-        VStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(TranslationMode.allCases) { mode in
-                        let selected = viewModel.activeMode == mode
-                        let available = viewModel.isModeModelAvailable(mode)
-                        Button {
-                            viewModel.selectTranslationMode(mode)
-                        } label: {
-                            Text(available ? mode.shortLabel : "\(mode.shortLabel) (缺模型)")
-                                .font(.caption.weight(selected ? .semibold : .regular))
-                                .foregroundColor(selected ? zhColor : (available ? Color(white: 0.78) : Color(white: 0.42)))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 10)
-                                        .fill(selected ? zhColor.opacity(0.18) : Color(red: 23/255, green: 29/255, blue: 41/255))
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10)
-                                        .stroke(selected ? zhColor.opacity(0.7) : dividerColor, lineWidth: 1)
-                                )
-                        }
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+            StatusRow(viewModel: viewModel, s: s)
+                .padding(.horizontal, 20)
+                .frame(minHeight: 28)
+
+            HStack(spacing: 0) {
+                sizeButton
+                Spacer(minLength: 12)
+                micButton(diameter: 80)
+                Spacer(minLength: 12)
+                transcriptButton
             }
-            .background(Color(red: 15/255, green: 19/255, blue: 28/255))
-
-            dividerColor.frame(height: 1)
+            .padding(.horizontal, 28)
+            .padding(.top, 8)
+            .padding(.bottom, 10)
         }
     }
 
-    // MARK: - Status Banners
+    private var landscapeLayout: some View {
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                DirectionCard(viewModel: viewModel, s: s)
+                    .frame(maxWidth: 480)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                bannerStack
+                    .padding(.horizontal, 16)
+                captionArea(showIllustration: false)
+                StatusRow(viewModel: viewModel, s: s)
+                    .padding(.horizontal, 20)
+                    .frame(minHeight: 28)
+                    .padding(.bottom, 4)
+            }
+
+            VStack(spacing: 0) {
+                settingsButton
+                    .padding(.top, 4)
+                Spacer(minLength: 8)
+                micButton(diameter: 72)
+                Spacer(minLength: 8)
+                VStack(spacing: 12) {
+                    sizeButton
+                    transcriptButton
+                }
+                .padding(.bottom, 8)
+            }
+            .frame(width: 96)
+        }
+    }
+
+    // MARK: - 按鈕
+
+    private var settingsButton: some View {
+        Button {
+            showSettings = true
+        } label: {
+            Image(systemName: "slider.horizontal.3")
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundColor(Theme.icon)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(s.settings)
+        .accessibilityIdentifier("settingsButton")
+    }
+
+    private var sizeName: String {
+        switch settings.captionSize {
+        case .small: return s.sizeSmall
+        case .medium: return s.sizeMedium
+        case .large: return s.sizeLarge
+        }
+    }
+
+    private var sizeButton: some View {
+        Button {
+            settings.captionSize = settings.captionSize.next
+        } label: {
+            VStack(spacing: 1) {
+                Text(verbatim: "Aa")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundColor(Theme.icon)
+                Text(sizeName)
+                    .font(.system(size: 11))
+                    .foregroundColor(Theme.textSecondary)
+            }
+            .squareControl()
+        }
+        .accessibilityLabel(s.captionSizeLabel(sizeName))
+        .accessibilityIdentifier("captionSizeButton")
+    }
+
+    private func micButton(diameter: CGFloat) -> some View {
+        MicButton(
+            isListening: viewModel.isListening,
+            isEnabled: viewModel.isListening || viewModel.canStartListening,
+            label: viewModel.isListening ? s.micStop : s.micStart,
+            diameter: diameter
+        ) {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            viewModel.toggleListening()
+        }
+    }
+
+    private var transcriptButton: some View {
+        Menu {
+            Button {
+                viewModel.copyTranscriptToClipboard()
+            } label: {
+                Label(s.copyAll, systemImage: "doc.on.doc")
+            }
+            Button {
+                ShareSheet.present(text: viewModel.transcriptText())
+            } label: {
+                Label(s.share, systemImage: "square.and.arrow.up")
+            }
+            Divider()
+            Button(role: .destructive) {
+                showClearConfirm = true
+            } label: {
+                Label(s.clearCaptions, systemImage: "trash")
+            }
+        } label: {
+            VStack(spacing: 2) {
+                Image(systemName: "doc.text")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundColor(Theme.icon)
+                Text(s.transcript)
+                    .font(.system(size: 11))
+                    .foregroundColor(Theme.textSecondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+            .squareControl()
+        }
+        .disabled(!viewModel.hasTranscript)
+        .opacity(viewModel.hasTranscript ? 1 : 0.4)
+        .accessibilityLabel(s.transcript)
+        .accessibilityIdentifier("transcriptMenu")
+    }
+
+    // MARK: - 提示橫幅
 
     @ViewBuilder
-    private var statusBanners: some View {
-        VStack(spacing: 8) {
-            if case .loading(let msg) = viewModel.asrState {
-                progressBanner(title: "第一階段 ASR 準備中", message: msg)
-            } else if case .missingModel(let msg) = viewModel.asrState {
-                actionBanner(
-                    title: "尚未放入 ASR 語音模型",
-                    message: msg,
-                    buttonTitle: "重新掃描",
-                    tint: .orange
-                ) {
-                    viewModel.refreshAndInitializeAll()
-                }
-            } else if case .error(let msg) = viewModel.asrState {
-                actionBanner(title: "ASR 錯誤", message: msg, buttonTitle: "重試", tint: .red) {
-                    viewModel.refreshAndInitializeAll()
+    private var bannerStack: some View {
+        let banners = currentBanners
+        if !banners.isEmpty {
+            VStack(spacing: 8) {
+                ForEach(banners) { banner in
+                    BannerView(banner: banner, dismissLabel: s.dismiss)
                 }
             }
-
-            if case .loading(let msg) = viewModel.llmState {
-                progressBanner(title: "第二階段 LLM 翻譯引擎準備中", message: msg)
-            } else if case .missingModel(let msg) = viewModel.llmState {
-                actionBanner(
-                    title: "尚未載入本地翻譯模型 (.gguf)",
-                    message: msg,
-                    buttonTitle: "匯入",
-                    tint: .yellow
-                ) {
-                    showFileImporter = true
-                }
-            } else if case .error(let msg) = viewModel.llmState {
-                actionBanner(title: "LLM 錯誤", message: msg, buttonTitle: "匯入模型", tint: .red) {
-                    showFileImporter = true
-                }
-            }
-
-            if let err = viewModel.errorBanner {
-                actionBanner(title: "提示", message: err, buttonTitle: "關閉", tint: .red) {
-                    viewModel.errorBanner = nil
-                }
-            }
+            .padding(.top, 10)
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 8)
     }
 
-    private func progressBanner(title: String, message: String) -> some View {
-        HStack(spacing: 12) {
-            ProgressView().tint(zhColor)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.caption.bold()).foregroundColor(.white)
-                Text(message).font(.caption2).foregroundColor(draftColor)
-            }
-            Spacer()
-        }
-        .padding(12)
-        .background(cardColor, in: RoundedRectangle(cornerRadius: 12))
+    /// 「檔案」App 裡看到的資料夾路徑
+    private func filesPath(_ folder: String) -> String {
+        s.filesPath(appName, folder)
     }
 
-    private func actionBanner(
-        title: String,
-        message: String,
-        buttonTitle: String,
-        tint: Color,
-        action: @escaping () -> Void
-    ) -> some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.caption.bold()).foregroundColor(tint)
-                Text(message).font(.caption2).foregroundColor(Color(white: 0.78))
-            }
-            Spacer()
-            Button(buttonTitle, action: action)
-                .font(.caption.bold())
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(tint.opacity(0.22), in: RoundedRectangle(cornerRadius: 8))
-                .foregroundColor(tint)
-        }
-        .padding(12)
-        .background(cardColor, in: RoundedRectangle(cornerRadius: 12))
+    private var memoryBudgetText: String {
+        DeviceMemoryProfile.gbText(viewModel.memoryProfile.appMemoryBudgetBytes)
     }
 
-    // MARK: - Subtitle List
+    private var currentBanners: [Banner] {
+        var list: [Banner] = []
+        let rescan = { viewModel.rescanModels() }
+        let importModel = { showImporter = true }
 
-    private var subtitleListArea: some View {
-        ZStack(alignment: .bottomTrailing) {
-            if viewModel.entries.isEmpty && viewModel.currentDraftText.isEmpty {
-                emptyPlaceholder
-            } else {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(spacing: 12) {
-                            ForEach(viewModel.entries) { entry in
-                                finalizedSubtitleCard(entry)
-                                    .id(entry.id)
-                            }
+        switch viewModel.asrStatus {
+        case .loading:
+            list.append(Banner(id: "asr", kind: .progress, title: s.loadingSpeechModel))
+        case .missingVad:
+            list.append(Banner(id: "asr", kind: .warning, title: s.speechModelMissing,
+                               detail: s.speechModelMissingVad(filesPath("asr")), actionTitle: s.rescan, action: rescan))
+        case .missingEngine:
+            list.append(Banner(id: "asr", kind: .warning, title: s.speechModelMissing,
+                               detail: s.speechModelMissingEngine(filesPath("asr")), actionTitle: s.rescan, action: rescan))
+        case .failed(let failure):
+            list.append(Banner(id: "asr", kind: .error, title: s.speechModelFailed,
+                               detail: failure.message(s), actionTitle: s.retry, action: rescan))
+        case .idle, .ready:
+            break
+        }
 
-                            if !viewModel.currentDraftText.isEmpty {
-                                liveDraftCard(viewModel.currentDraftText)
-                                    .id("live_draft")
-                            }
+        if let importing = viewModel.importingModelName {
+            list.append(Banner(id: "import", kind: .progress, title: s.importingModel, trailing: importing))
+        }
+        switch viewModel.llmStatus {
+        case .loading(let model):
+            list.append(Banner(id: "llm", kind: .progress, title: s.loadingTranslationModel,
+                               detail: s.loadingTranslationDetail, trailing: model))
+        case .missing:
+            list.append(Banner(id: "llm", kind: .warning, title: s.translationModelMissing,
+                               detail: s.translationModelMissingDetail, actionTitle: s.importModel, action: importModel))
+        case .allTooLarge(let count):
+            list.append(Banner(id: "llm", kind: .warning, title: s.translationModelMissing,
+                               detail: s.translationModelsTooLarge(count, memoryBudgetText),
+                               actionTitle: s.importModel, action: importModel))
+        case .notEnoughMemory(let model, let need):
+            list.append(Banner(id: "llm", kind: .warning, title: s.translationModelMissing,
+                               detail: s.notEnoughMemory(model, DeviceMemoryProfile.gbText(need), memoryBudgetText),
+                               actionTitle: s.importModel, action: importModel))
+        case .failed(let failure):
+            list.append(Banner(id: "llm", kind: .error, title: s.translationModelFailed,
+                               detail: failure.message(s), actionTitle: s.importModel, action: importModel))
+        case .idle, .ready:
+            break
+        }
 
-                            Color.clear
-                                .frame(height: 1)
-                                .id("bottom_anchor")
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 12)
-                        .padding(.bottom, 72)
+        if let notice = viewModel.notice {
+            var banner = Banner(id: "notice", kind: .error, title: noticeText(notice))
+            banner.dismiss = { viewModel.notice = nil }
+            if notice == .micDenied || notice == .micNeeded {
+                banner.actionTitle = s.openSettings
+                banner.action = {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
                     }
-                    .simultaneousGesture(
-                        DragGesture(minimumDistance: 12).onChanged { value in
-                            // 使用者向上滑動查看歷史記錄時暫停自動捲動
-                            if value.translation.height > 15 {
-                                autoScrollEnabled = false
-                            }
-                        }
-                    )
-                    .onChange(of: viewModel.entries.count) { _ in
-                        if autoScrollEnabled {
-                            withAnimation(.easeOut(duration: 0.15)) {
-                                proxy.scrollTo("bottom_anchor", anchor: .bottom)
-                            }
-                        }
-                    }
-                    .onChange(of: viewModel.entries.last?.translatedText ?? "") { _ in
-                        if autoScrollEnabled {
-                            proxy.scrollTo("bottom_anchor", anchor: .bottom)
-                        }
-                    }
-                    .onChange(of: viewModel.currentDraftText) { _ in
-                        if autoScrollEnabled {
-                            proxy.scrollTo("bottom_anchor", anchor: .bottom)
-                        }
-                    }
+                }
+            }
+            list.append(banner)
+        }
+        return list
+    }
 
-                    if !autoScrollEnabled {
+    /// 手機上顯示的 App 名稱（「檔案」App 的資料夾名稱與 iPhone 設定裡的名稱都依手機語言）
+    private var appName: String {
+        let info = Bundle.main.localizedInfoDictionary ?? Bundle.main.infoDictionary ?? [:]
+        return (info["CFBundleDisplayName"] as? String) ?? s.appTitle
+    }
+
+    private func noticeText(_ notice: Notice) -> String {
+        switch notice {
+        case .micDenied: return s.micDenied(appName)
+        case .micNeeded: return s.micNeeded(appName)
+        case .speechNotReady: return s.speechNotReady
+        case .cannotStartListening(let failure): return s.cannotStartListening(failure.message(s))
+        case .cannotResumeListening(let failure): return s.cannotResumeListening(failure.message(s))
+        case .notEnoughMemory(let model, let need):
+            return s.notEnoughMemory(model, DeviceMemoryProfile.gbText(need), memoryBudgetText)
+        case .importFailed(let failure): return s.importFailed(failure.message(s))
+        }
+    }
+
+    private func toastText(_ toast: Toast) -> String {
+        switch toast {
+        case .copiedTranscript: return s.copiedTranscript
+        case .importedAndLoaded(let name): return s.importedAndLoaded(name)
+        }
+    }
+
+    // MARK: - 字幕
+
+    private func captionArea(showIllustration: Bool) -> some View {
+        GeometryReader { geo in
+            ScrollViewReader { proxy in
+                ScrollView(showsIndicators: false) {
+                    LazyVStack(alignment: .leading, spacing: 18) {
+                        if viewModel.entries.isEmpty && viewModel.draftText.isEmpty {
+                            EmptyCaptionsView(
+                                title: viewModel.isListening ? s.emptyListeningTitle : s.emptyTitle,
+                                lines: [s.emptyLine1, s.emptyLine2],
+                                showIllustration: showIllustration
+                            )
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: max(0, geo.size.height - 24))
+                        }
+                        ForEach(viewModel.entries) { entry in
+                            CaptionRow(
+                                entry: entry,
+                                isNewest: entry.id == viewModel.entries.last?.id,
+                                showDirectionBadge: viewModel.activeMode == .autoBidirectional,
+                                size: settings.captionSize,
+                                script: settings.chineseScript,
+                                translationAvailable: viewModel.isTranslationAvailable,
+                                s: s
+                            )
+                            .id(entry.id)
+                        }
+                        if !viewModel.draftText.isEmpty {
+                            DraftRow(text: viewModel.draftText, badge: s.draftBadge,
+                                     size: settings.captionSize, script: settings.chineseScript)
+                                .id("draft")
+                        }
+                        Color.clear
+                            .frame(height: 1)
+                            .id("bottom")
+                            .onAppear { followLatest = true }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 12)
+                    .frame(minHeight: geo.size.height, alignment: .bottom)
+                }
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 10).onChanged { value in
+                        // 往下拖＝往回看舊字幕：暫停自動捲到最新
+                        if value.translation.height > 12 { followLatest = false }
+                    }
+                )
+                .onChange(of: viewModel.entries.count) { _ in scrollToLatest(proxy, animated: true) }
+                .onChange(of: viewModel.entries.last?.translation) { _ in scrollToLatest(proxy, animated: false) }
+                .onChange(of: viewModel.draftText) { _ in scrollToLatest(proxy, animated: false) }
+                .onChange(of: settings.captionSize) { _ in scrollToLatest(proxy, animated: false) }
+                .overlay(alignment: .bottomTrailing) {
+                    if !followLatest && viewModel.hasTranscript {
                         Button {
-                            autoScrollEnabled = true
-                            withAnimation(.easeOut(duration: 0.25)) {
-                                proxy.scrollTo("bottom_anchor", anchor: .bottom)
-                            }
+                            followLatest = true
+                            withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo("bottom", anchor: .bottom) }
                         } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "arrow.down")
-                                Text("回到底部")
-                            }
-                            .font(.caption.bold())
-                            .foregroundColor(.black)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .background(zhColor, in: Capsule())
-                            .shadow(radius: 6)
+                            Label(s.jumpToLatest, systemImage: "arrow.down")
+                                .font(.footnote.weight(.bold))
+                                .foregroundColor(Theme.onAccent)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 9)
+                                .background(Capsule().fill(Theme.accent))
                         }
                         .padding(.trailing, 16)
-                        .padding(.bottom, 16)
+                        .padding(.bottom, 10)
+                        .accessibilityIdentifier("jumpToLatest")
                     }
                 }
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func finalizedSubtitleCard(_ entry: SubtitleEntry) -> some View {
-        let transColor = entry.direction == .enToZh ? zhColor : enColor
-        return VStack(alignment: .leading, spacing: 8) {
-            if viewModel.activeMode == .autoBidirectional {
-                Text(entry.direction.badge)
-                    .font(.caption2.bold())
-                    .foregroundColor(transColor)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(transColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 6))
-            }
-
-            // 上排：原文定稿（白色正體）
-            Text(entry.sourceText)
-                .font(.system(size: 19, weight: .regular))
-                .foregroundColor(.white)
-                .fixedSize(horizontal: false, vertical: true)
-
-            dividerColor.frame(height: 1)
-
-            // 下排：打字機串流翻譯
-            if !entry.translatedText.isEmpty {
-                Text(entry.isTranslating ? "\(entry.translatedText) ▍" : entry.translatedText)
-                    .font(.system(size: 21, weight: .medium))
-                    .foregroundColor(transColor)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if entry.isTranslating {
-                HStack(spacing: 8) {
-                    ProgressView().scaleEffect(0.8).tint(transColor)
-                    Text("口譯翻譯中…")
-                        .font(.subheadline.italic())
-                        .foregroundColor(draftColor)
-                }
-            } else {
-                Text("（請匯入本地 .gguf 模型以啟用翻譯）")
-                    .font(.footnote)
-                    .foregroundColor(Color(white: 0.45))
-            }
+    private func scrollToLatest(_ proxy: ScrollViewProxy, animated: Bool) {
+        guard followLatest else { return }
+        if animated {
+            withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo("bottom", anchor: .bottom) }
+        } else {
+            proxy.scrollTo("bottom", anchor: .bottom)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
-        .background(cardColor, in: RoundedRectangle(cornerRadius: 14))
-    }
-
-    private func liveDraftCard(_ text: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Circle().fill(zhColor).frame(width: 8, height: 8)
-                Text("即時語音草稿")
-                    .font(.caption2)
-                    .foregroundColor(Color(white: 0.52))
-            }
-            Text(text)
-                .font(.system(size: 19).italic())
-                .foregroundColor(draftColor)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
-        .background(Color(red: 18/255, green: 22/255, blue: 32/255), in: RoundedRectangle(cornerRadius: 14))
-    }
-
-    private var emptyPlaceholder: some View {
-        VStack(spacing: 10) {
-            Text(viewModel.isListening ? "正在聆聽（\(viewModel.activeMode.shortLabel)）…" : "離線雙語字幕 (Apple Metal)")
-                .font(.title3.bold())
-                .foregroundColor(.white)
-            Text(viewModel.activeMode.description)
-                .font(.footnote)
-                .foregroundColor(zhColor)
-                .multilineTextAlignment(.center)
-            Text("上排即時顯示淺灰斜體草稿，停頓約 0.45 秒定稿後，下排以 Metal GPU 逐字串流翻譯。")
-                .font(.footnote)
-                .foregroundColor(draftColor)
-                .multilineTextAlignment(.center)
-        }
-        .padding(32)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    // MARK: - Bottom Control Bar + Live Mic Meter
-
-    private var bottomControlBar: some View {
-        VStack(spacing: 0) {
-            dividerColor.frame(height: 1)
-
-            if viewModel.isListening {
-                VStack(spacing: 6) {
-                    HStack {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(isMicWarning ? Color.orange : (viewModel.isSpeechDetected ? Color.green : zhColor))
-                                .frame(width: 8, height: 8)
-                            Text(listeningStatusText)
-                                .font(.caption.weight(.medium))
-                                .foregroundColor(isMicWarning ? .orange : (viewModel.isSpeechDetected ? enColor : draftColor))
-                        }
-                        Spacer()
-                        Text("\(viewModel.activeAudioModeLabel) \(Int(viewModel.audioMeter.db)) dB")
-                            .font(.caption2)
-                            .foregroundColor(Color(white: 0.55))
-                    }
-
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(Color(red: 31/255, green: 39/255, blue: 54/255))
-                            Capsule()
-                                .fill(viewModel.isSpeechDetected ? enColor : zhColor)
-                                .frame(width: max(4, geo.size.width * CGFloat(viewModel.audioMeter.level)))
-                                .animation(.linear(duration: 0.06), value: viewModel.audioMeter.level)
-                        }
-                    }
-                    .frame(height: 6)
-                }
-                .padding(.horizontal, 20)
-                .padding(.top, 10)
-            }
-
-            Button {
-                viewModel.toggleListening()
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: viewModel.isListening ? "stop.fill" : "mic.fill")
-                        .font(.system(size: 18, weight: .bold))
-                    Text(viewModel.isListening ? "停止收音" : "開始即時字幕")
-                        .font(.headline.bold())
-                }
-                .foregroundColor(viewModel.isListening ? .white : .black)
-                .frame(maxWidth: .infinity)
-                .frame(height: 52)
-                .background(
-                    viewModel.isListening ? Color.red : (viewModel.canStartListening ? zhColor : Color.gray.opacity(0.4)),
-                    in: Capsule()
-                )
-            }
-            .disabled(!viewModel.canStartListening && !viewModel.isListening)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
-        }
-        .background(barColor)
-    }
-
-    private var isMicWarning: Bool {
-        viewModel.isAudioInterrupted || viewModel.audioMeter.isDeadSilent
-    }
-
-    private var listeningStatusText: String {
-        if viewModel.isAudioInterrupted {
-            return "收音被來電／Siri 中斷，結束後自動恢復"
-        }
-        if viewModel.audioMeter.isDeadSilent {
-            return "麥克風無輸入訊號（全靜音）"
-        }
-        return viewModel.isSpeechDetected ? "偵測到人聲，辨識中…" : "收音中（等待說話）"
     }
 }
 
-// MARK: - Model Manager Sheet
+// MARK: - 翻譯方向
 
-private struct ModelManagerSheet: View {
+private struct DirectionCard: View {
     @ObservedObject var viewModel: SubtitleViewModel
-    let onImportLlm: () -> Void
-    @Environment(\.dismiss) private var dismiss
+    let s: Strings
+
+    private var direction: TranslationDirectionPreference {
+        viewModel.activeMode?.direction ?? viewModel.settings.direction
+    }
+
+    private func names(_ direction: TranslationDirectionPreference) -> (from: String, to: String) {
+        switch direction {
+        case .zhToEn: return (s.chinese, s.english)
+        case .enToZh: return (s.english, s.chinese)
+        case .auto: return (s.autoSource, s.autoTarget)
+        }
+    }
+
+    private func optionTitle(_ direction: TranslationDirectionPreference) -> String {
+        switch direction {
+        case .zhToEn: return s.directionZhToEn
+        case .enToZh: return s.directionEnToZh
+        case .auto: return s.directionAuto
+        }
+    }
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section("裝置硬體與自動配置") {
-                    Text(viewModel.memoryProfile.summaryLabel)
-                        .font(.subheadline)
-                    Text(
-                        viewModel.memoryProfile.isCompactMemoryDevice
-                            ? "偵測為 8GB 以下 RAM 機型（如 iPhone 15 / 14 系列及更早），已自動優化 KV Cache，建議搭配 Qwen3-0.6B-Q4_K_M 或 Qwen3-1.7B-Q4_K_M。"
-                            : "偵測為 8GB 以上 RAM 機型（如 iPhone 15 Pro 及更新），已啟用完整 Metal GPU 與 2048 Context，建議 Qwen3-1.7B-Q4_K_M。"
-                    )
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    if viewModel.memoryProfile.appMemoryBudgetBytes > 0 {
-                        Text("iOS 給本 App 的記憶體上限約 \(DeviceMemoryProfile.gbText(viewModel.memoryProfile.appMemoryBudgetBytes))，超過會被系統強制關閉；放不下的模型會標示並停用。")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                }
+        let current = names(direction)
+        HStack(spacing: 0) {
+            directionMenu {
+                column(caption: s.captionFrom, value: current.from, highlighted: false)
+            }
+            .accessibilityIdentifier("directionFrom")
+            centerControl
+            directionMenu {
+                column(caption: s.captionTo, value: current.to, highlighted: true)
+            }
+            .accessibilityIdentifier("directionTo")
+        }
+        .frame(minHeight: 60)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Theme.card))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Theme.cardBorder, lineWidth: 1))
+    }
 
-                Section("第一階段 ASR（我的 iPhone → 離線雙語字幕 → asr/）") {
-                    rowStatus("Silero VAD (silero_vad.onnx)", ready: viewModel.hasVadModel)
-                    rowStatus("Moonshine-Medium-EN (英→繁中 專業)", ready: viewModel.hasMoonshineModel)
-                    rowStatus("SenseVoice-Small (極速 / 中→英 / 自動)", ready: viewModel.hasSenseVoiceModel)
-                    Button("重新掃描「檔案」App 模型資料夾") {
-                        viewModel.refreshAndInitializeAll()
-                        dismiss()
-                    }
-                }
-
-                Section("第二階段 LLM（llm/*.gguf）") {
-                    if viewModel.availableLlmModels.isEmpty {
-                        Text("尚未發現 .gguf 模型檔，請點下方匯入或直接放進「檔案」App 的 llm/ 資料夾。")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+    private func directionMenu<Content: View>(@ViewBuilder label: () -> Content) -> some View {
+        Menu {
+            ForEach([TranslationDirectionPreference.zhToEn, .enToZh, .auto]) { option in
+                Button {
+                    viewModel.settings.direction = option
+                } label: {
+                    if option == direction {
+                        Label(optionTitle(option), systemImage: "checkmark")
                     } else {
-                        ForEach(viewModel.availableLlmModels, id: \.self) { url in
-                            let selected = url.lastPathComponent == viewModel.activeLlmModelName
-                            let fits = viewModel.canLoadLlmModel(url)
-                            Button {
-                                Task {
-                                    await viewModel.loadLlmModel(at: url)
-                                    dismiss()
-                                }
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading) {
-                                        Text(url.lastPathComponent).foregroundColor(fits ? .primary : .secondary)
-                                        Text(fits ? fileSizeLabel(url) : "\(fileSizeLabel(url)) · 超出本機記憶體上限")
-                                            .font(.caption2)
-                                            .foregroundColor(fits ? .secondary : .orange)
-                                    }
-                                    Spacer()
-                                    if selected {
-                                        Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
-                                    }
-                                }
-                            }
-                            .disabled(!fits)
+                        Text(optionTitle(option))
+                        if !viewModel.isDirectionAvailable(option) {
+                            Text(s.needsSenseVoice)
                         }
                     }
+                }
+                .disabled(!viewModel.isDirectionAvailable(option))
+            }
+        } label: {
+            label()
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(s.directionMenu)
+        .accessibilityValue(optionTitle(direction))
+    }
 
-                    Button {
-                        onImportLlm()
-                    } label: {
-                        Label("從「檔案」匯入 .gguf 模型", systemImage: "folder.badge.plus")
+    private func column(caption: String, value: String, highlighted: Bool) -> some View {
+        VStack(spacing: 1) {
+            Text(caption)
+                .font(.caption)
+                .foregroundColor(Theme.textTertiary)
+            Text(value)
+                .font(.headline.weight(.bold))
+                .foregroundColor(highlighted ? Theme.accent : Theme.textPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        }
+        .padding(.vertical, 8)
+        .padding(.horizontal, 6)
+    }
+
+    @ViewBuilder
+    private var centerControl: some View {
+        if direction == .auto {
+            Image(systemName: "arrow.left.arrow.right")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundColor(Theme.textSecondary)
+                .frame(width: 56, height: 44)
+                .accessibilityHidden(true)
+        } else {
+            let opposite: TranslationDirectionPreference = direction == .zhToEn ? .enToZh : .zhToEn
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                viewModel.swapDirection()
+            } label: {
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundColor(Theme.accent)
+                    .frame(width: 44, height: 44)
+                    .background(Circle().fill(Theme.control))
+                    .overlay(Circle().stroke(Theme.controlBorder, lineWidth: 1))
+            }
+            .frame(width: 56)
+            .disabled(!viewModel.isDirectionAvailable(opposite))
+            .accessibilityLabel(s.swapLanguages)
+            .accessibilityIdentifier("swapButton")
+        }
+    }
+}
+
+// MARK: - 字幕列
+
+private struct CaptionRow: View {
+    let entry: SubtitleEntry
+    let isNewest: Bool
+    let showDirectionBadge: Bool
+    let size: CaptionSize
+    let script: ChineseScript
+    let translationAvailable: Bool
+    let s: Strings
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if showDirectionBadge {
+                Text(entry.direction.badge(s))
+                    .font(.caption2.weight(.bold))
+                    .foregroundColor(Theme.accent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Theme.accent.opacity(0.14)))
+            }
+            Text(entry.source)
+                .font(.system(size: size.sourcePointSize))
+                .foregroundColor(Theme.captionSource)
+                .lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
+            translation
+        }
+        .chineseTypesetting(script.locale)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("captionRow")
+    }
+
+    @ViewBuilder
+    private var translation: some View {
+        let font = Font.system(size: size.translationPointSize, weight: .medium)
+        if !entry.translation.isEmpty {
+            if entry.isTranslating {
+                StreamingText(text: entry.translation, font: font, color: isNewest ? Theme.captionNewest : Theme.captionOlder)
+            } else {
+                Text(entry.translation)
+                    .font(font)
+                    .foregroundColor(isNewest ? Theme.captionNewest : Theme.captionOlder)
+                    .lineSpacing(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+        } else if entry.isTranslating {
+            Text(s.translating)
+                .font(.system(size: size.sourcePointSize))
+                .foregroundColor(Theme.textSecondary)
+        } else if let failure = entry.failure {
+            Text(s.translationFailed(failure.message(s)))
+                .font(.footnote)
+                .foregroundColor(Theme.warning)
+        } else if !translationAvailable {
+            Text(s.noTranslationModel)
+                .font(.footnote)
+                .foregroundColor(Theme.textSecondary)
+        }
+    }
+}
+
+/// 串流中的譯文，結尾有閃爍游標（開啟「減少動態效果」時不閃）
+private struct StreamingText: View {
+    let text: String
+    let font: Font
+    let color: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.5)) { context in
+            let caretOn = reduceMotion || Int(context.date.timeIntervalSinceReferenceDate * 2) % 2 == 0
+            (Text(text).foregroundColor(color) + Text(verbatim: " ▍").foregroundColor(caretOn ? Theme.accent : .clear))
+                .font(font)
+                .lineSpacing(4)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+private struct DraftRow: View {
+    let text: String
+    let badge: String
+    let size: CaptionSize
+    let script: ChineseScript
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(badge)
+                .font(.caption.weight(.bold))
+                .foregroundColor(Theme.onAccent)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.accent))
+            Text(text)
+                .font(.system(size: size.sourcePointSize + 1))
+                .foregroundColor(Theme.draft)
+                .lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .chineseTypesetting(script.locale)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("draftRow")
+    }
+}
+
+private struct EmptyCaptionsView: View {
+    let title: String
+    let lines: [String]
+    let showIllustration: Bool
+
+    var body: some View {
+        VStack(spacing: 16) {
+            if showIllustration {
+                BubblesIllustration()
+                    .frame(width: 96, height: 80)
+                    .accessibilityHidden(true)
+            }
+            Text(title)
+                .font(.title2.weight(.bold))
+                .multilineTextAlignment(.center)
+            Text(lines.joined(separator: "\n"))
+                .font(.subheadline)
+                .foregroundColor(Theme.textSecondary)
+                .multilineTextAlignment(.center)
+                .lineSpacing(5)
+        }
+        .padding(.horizontal, 12)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// 兩個對話泡泡（原文白、譯文青），與互動原型相同
+private struct BubblesIllustration: View {
+    var body: some View {
+        Canvas { context, _ in
+            func rounded(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ r: CGFloat) -> Path {
+                Path(roundedRect: CGRect(x: x, y: y, width: w, height: h), cornerRadius: r)
+            }
+            func triangle(_ a: CGPoint, _ b: CGPoint, _ c: CGPoint) -> Path {
+                var path = Path()
+                path.move(to: a)
+                path.addLine(to: b)
+                path.addLine(to: c)
+                path.closeSubpath()
+                return path
+            }
+            let light = Color(hex: 0xE8EEF7)
+            context.fill(rounded(6, 6, 56, 40, 12), with: .color(light))
+            context.fill(triangle(CGPoint(x: 18, y: 44), CGPoint(x: 16, y: 58), CGPoint(x: 30, y: 46)), with: .color(light))
+            context.fill(rounded(34, 26, 56, 40, 12), with: .color(Theme.accent))
+            context.fill(triangle(CGPoint(x: 78, y: 64), CGPoint(x: 80, y: 76), CGPoint(x: 68, y: 66)), with: .color(Theme.accent))
+            let lineDark = Color(hex: 0x1C2538)
+            context.fill(rounded(16, 18, 30, 5, 2.5), with: .color(lineDark))
+            context.fill(rounded(16, 28, 20, 5, 2.5), with: .color(lineDark))
+            context.fill(rounded(44, 38, 34, 5, 2.5), with: .color(Theme.background))
+            context.fill(rounded(44, 48, 24, 5, 2.5), with: .color(Theme.background))
+        }
+    }
+}
+
+// MARK: - 狀態列
+
+private struct StatusRow: View {
+    @ObservedObject var viewModel: SubtitleViewModel
+    let s: Strings
+
+    private var direction: TranslationDirectionPreference {
+        viewModel.activeMode?.direction ?? viewModel.settings.direction
+    }
+
+    private var status: (text: String, dot: Color) {
+        if viewModel.isListening {
+            if viewModel.isAudioInterrupted { return (s.statusInterrupted, Theme.warning) }
+            if viewModel.isMicSilent { return (s.statusNoInput, Theme.warning) }
+            switch direction {
+            case .zhToEn: return (s.statusListening(s.chinese, s.english), Theme.accent)
+            case .enToZh: return (s.statusListening(s.english, s.chinese), Theme.accent)
+            case .auto: return (s.statusListeningAuto, Theme.accent)
+            }
+        }
+        switch viewModel.asrStatus {
+        case .ready: return (viewModel.hasTranscript ? s.statusPaused : s.statusReady, Theme.idleDot)
+        case .idle, .loading: return (s.statusLoading, Theme.idleDot)
+        case .missingVad, .missingEngine: return (s.statusNeedsModel, Theme.warning)
+        case .failed: return (s.speechModelFailed, Theme.warning)
+        }
+    }
+
+    var body: some View {
+        let status = status
+        HStack(spacing: 8) {
+            Circle()
+                .fill(status.dot)
+                .frame(width: 8, height: 8)
+            Text(status.text)
+                .font(.footnote)
+                .foregroundColor(Theme.textMuted)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .accessibilityIdentifier("statusText")
+            Spacer(minLength: 8)
+            LevelBars(level: viewModel.level, isActive: viewModel.isListening && !viewModel.isAudioInterrupted)
+        }
+    }
+}
+
+/// 五格音量條（只有它跟著每 64ms 的音量更新重畫）
+private struct LevelBars: View {
+    @ObservedObject var level: AudioLevelMonitor
+    let isActive: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let weights: [CGFloat] = [0.55, 0.85, 1.0, 0.8, 0.6]
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(0..<5, id: \.self) { index in
+                Capsule()
+                    .fill(isActive ? Theme.accent : Theme.meterIdle)
+                    .frame(width: 4, height: isActive ? 4 + CGFloat(level.meter.level) * 20 * Self.weights[index] : 4)
+            }
+        }
+        .frame(height: 24)
+        .animation(reduceMotion ? nil : .linear(duration: 0.08), value: level.meter.level)
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - 共用元件
+
+private struct OfflineBadge: View {
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(Theme.okDot)
+                .frame(width: 6, height: 6)
+            Text(text)
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
+        }
+        .foregroundColor(Theme.okText)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 3)
+        .background(Capsule().fill(Theme.okBackground))
+        .fixedSize()
+    }
+}
+
+private struct MicButton: View {
+    let isListening: Bool
+    let isEnabled: Bool
+    let label: String
+    let diameter: CGFloat
+    let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                if isListening && !reduceMotion {
+                    PulseRing()
+                }
+                Circle()
+                    .fill(isListening ? Theme.accent : Theme.card)
+                Circle()
+                    .stroke(Theme.accent, lineWidth: 2)
+                Image(systemName: isListening ? "pause.fill" : "mic.fill")
+                    .font(.system(size: diameter * 0.36, weight: .semibold))
+                    .foregroundColor(isListening ? Theme.onAccent : Theme.accent)
+            }
+            .frame(width: diameter, height: diameter)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1 : 0.4)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier("micButton")
+    }
+}
+
+/// 收音中麥克風外圈的擴散光環（最多放大 1.3 倍：直式不壓到上方狀態列文字，橫式不超出 96pt 側欄）
+private struct PulseRing: View {
+    @State private var expanded = false
+
+    var body: some View {
+        Circle()
+            .stroke(Theme.accent, lineWidth: 2)
+            .scaleEffect(expanded ? 1.3 : 1)
+            .opacity(expanded ? 0 : 0.6)
+            .onAppear {
+                withAnimation(.easeOut(duration: 1.6).repeatForever(autoreverses: false)) {
+                    expanded = true
+                }
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+private struct ToastView: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.footnote.weight(.semibold))
+            .foregroundColor(Theme.textPrimary)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(Capsule().fill(Color(hex: 0x1E293B)))
+            .overlay(Capsule().stroke(Theme.controlBorder, lineWidth: 1))
+            .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+            .padding(.horizontal, 24)
+            .accessibilityIdentifier("toast")
+    }
+}
+
+struct Banner: Identifiable {
+    enum Kind {
+        case progress
+        case warning
+        case error
+    }
+
+    let id: String
+    let kind: Kind
+    let title: String
+    var detail: String? = nil
+    var trailing: String? = nil
+    var actionTitle: String? = nil
+    var action: (() -> Void)? = nil
+    var dismiss: (() -> Void)? = nil
+}
+
+struct BannerView: View {
+    let banner: Banner
+    let dismissLabel: String
+
+    private var style: Theme.BannerStyle {
+        switch banner.kind {
+        case .progress: return Theme.infoBanner
+        case .warning: return Theme.warningBanner
+        case .error: return Theme.errorBanner
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            icon
+                .frame(width: 22, height: 22)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(banner.title)
+                        .font(.subheadline.weight(banner.detail == nil && banner.kind == .error ? .regular : .bold))
+                        .foregroundColor(banner.detail == nil && banner.kind == .error ? style.text : style.title)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let trailing = banner.trailing {
+                        Spacer(minLength: 4)
+                        Text(trailing)
+                            .font(.caption)
+                            .foregroundColor(style.text)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
                 }
-            }
-            .navigationTitle("本地模型管理")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
+                if let detail = banner.detail {
+                    Text(detail)
+                        .font(.footnote)
+                        .foregroundColor(style.text)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let actionTitle = banner.actionTitle, let action = banner.action {
+                    Button(actionTitle, action: action)
+                        .font(.footnote.weight(.bold))
+                        .foregroundColor(style.title)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 30)
+                        .background(Capsule().fill(style.title.opacity(0.16)))
+                        .padding(.top, 6)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let dismiss = banner.dismiss {
+                Button(action: dismiss) {
+                    Image(systemName: "xmark")
+                        .font(.footnote.weight(.bold))
+                        .foregroundColor(style.text)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(dismissLabel)
+            }
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(style.background))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(style.border, lineWidth: 1))
+        .accessibilityElement(children: .contain)
     }
 
-    private func rowStatus(_ name: String, ready: Bool) -> some View {
-        HStack {
-            Text(name).font(.subheadline)
-            Spacer()
-            Text(ready ? "已就緒" : "未放置")
-                .font(.caption.bold())
-                .foregroundColor(ready ? .green : .orange)
+    @ViewBuilder
+    private var icon: some View {
+        switch banner.kind {
+        case .progress:
+            ProgressView()
+                .tint(style.title)
+        case .warning:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundColor(style.title)
+        case .error:
+            Image(systemName: "exclamationmark.circle.fill")
+                .foregroundColor(style.title)
         }
     }
+}
 
-    private func fileSizeLabel(_ url: URL) -> String {
-        let bytes = ModelStorageManager.shared.fileSize(of: url)
-        return "\(bytes / (1024 * 1024)) MB"
+private extension View {
+    /// 56×56 圓角方形按鈕底；內容左右各留 4pt，較長的英文標籤（如 Transcript）會自動縮小而不貼邊
+    func squareControl() -> some View {
+        padding(.horizontal, 4)
+            .frame(width: 56, height: 56)
+            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Theme.card))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Theme.cardBorder, lineWidth: 1))
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+}
+
+/// 系統分享面板（在按下時才產生逐字稿，避免每次畫面更新都重算）
+enum ShareSheet {
+    @MainActor
+    static func present(text: String) {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let window = scenes.flatMap(\.windows).first(where: \.isKeyWindow),
+              var top = window.rootViewController else { return }
+        while let presented = top.presentedViewController { top = presented }
+        let controller = UIActivityViewController(activityItems: [text], applicationActivities: nil)
+        controller.popoverPresentationController?.sourceView = top.view
+        controller.popoverPresentationController?.sourceRect = CGRect(
+            x: top.view.bounds.midX, y: top.view.bounds.maxY - 80, width: 0, height: 0
+        )
+        top.present(controller, animated: true)
     }
 }

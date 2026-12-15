@@ -39,34 +39,22 @@ final class ModelStorageManager {
     var senseVoiceDir: URL { asrDir.appendingPathComponent("sensevoice", isDirectory: true) }
     var llmDir: URL { documentsDir.appendingPathComponent("llm", isDirectory: true) }
 
-    /// 首次啟動自動建立資料夾與說明檔，讓 iOS「檔案」App 立刻顯示 `我的 iPhone/離線雙語字幕/` 結構
+    /// 建立模型資料夾，讓 iOS「檔案」App 立刻顯示 `我的 iPhone/<App 名稱>/` 結構
     func ensureDirectoryStructure() {
         let dirs = [asrDir, moonshineDir, senseVoiceDir, llmDir]
         for dir in dirs {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
-        let readmeURL = documentsDir.appendingPathComponent("模型放置說明.txt")
-        if !fm.fileExists(atPath: readmeURL.path) {
-            let guide = """
-            請將模型檔案放入對應資料夾（與 Android 版 100% 通用）：
+    }
 
-            1. asr/silero_vad.onnx （必要）
-            2. asr/moonshine/ （英→繁中 專業版）：
-               - preprocess.onnx
-               - encode.int8.onnx
-               - uncached_decode.int8.onnx
-               - cached_decode.int8.onnx
-               - tokens.txt
-            3. asr/sensevoice/ （英→繁中 極速 / 中→英 / 中英自動）：
-               - model.int8.onnx
-               - tokens.txt
-            4. llm/ （本地翻譯模型 .gguf）：
-               - 推薦 8GB 以上 iPhone（15 Pro 及更新）：Qwen3-1.7B-Q4_K_M.gguf 或 Qwen2.5-3B-Instruct-Q4_K_M.gguf
-               - 推薦 8GB 以下 iPhone（15 / 14 系列及更早）：Qwen3-0.6B-Q4_K_M.gguf 或 Qwen3-1.7B-Q4_K_M.gguf
-               - 超出 iOS 給本 App 記憶體上限的模型會在 App 內標示並停用，避免被系統強制關閉
-            """
-            try? guide.write(to: readmeURL, atomically: true, encoding: .utf8)
+    /// 首次啟動時用當下的 App 語言寫一份模型放置說明；已有任一語言版本（使用者可能改過）就不再寫
+    func writeReadmeIfNeeded(fileName: String, body: String, knownFileNames: [String]) {
+        ensureDirectoryStructure()
+        let exists = (knownFileNames + [fileName]).contains {
+            fm.fileExists(atPath: documentsDir.appendingPathComponent($0).path)
         }
+        guard !exists else { return }
+        try? body.write(to: documentsDir.appendingPathComponent(fileName), atomically: true, encoding: .utf8)
     }
 
     func scanAsrModels() -> AsrModelBundle {
