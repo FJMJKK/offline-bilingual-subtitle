@@ -11,11 +11,13 @@
 
 | 情境 | 行為 |
 |---|---|
-| 來電、Siri、鬧鐘中斷收音 | 底部顯示「收音被來電／Siri 中斷，結束後自動恢復」；已收到的語音先定稿，中斷結束後自動恢復收音 |
+| 來電、Siri、鬧鐘中斷收音 | 底部狀態列顯示「收音因來電暫停，結束後自動繼續」；已收到的語音先定稿，中斷結束後自動恢復收音 |
 | 插拔 AirPods／有線耳機（收音裝置改變） | 依新的硬體格式自動重建收音，不需重按開始 |
 | 切到其他 App、鎖定螢幕 | iOS 不允許背景使用 Metal GPU、一般 App 也不能背景收音：自動暫停收音與翻譯（正在翻譯的句子會放回佇列），回到 App 後自動恢復 |
-| 自動恢復失敗 | 顯示錯誤提示並停止收音，再按一次「開始即時字幕」即可 |
+| 自動恢復失敗 | 顯示錯誤提示並停止收音，再按一次麥克風即可 |
 | 收音期間 | 螢幕保持常亮 |
+| 介面語言 | 預設跟隨手機系統的語言順序（取第一個支援的：簡體中文／繁體中文／English，都沒有時用 English），可在「設定 → App 語言」改；只改介面文字，不影響聽的語言與譯文 |
+| 中文用簡體或繁體 | 「設定 → 譯文」：自動／簡體／繁體，同時套用在辨識出的中文與譯文；自動＝跟 App 語言，App 為英文時看手機系統語言，都不是中文則用簡體 |
 
 ---
 
@@ -72,6 +74,7 @@ Sideloadly 有 Windows 與 macOS 版，流程相同：
 | 項目 | macOS | Windows |
 |---|---|---|
 | Swift 型別檢查（不需 Xcode，只要 Command Line Tools） | `sh ios/scripts/typecheck.sh` | 無法執行（沒有 Apple SDK） |
+| 模擬器自動化測試（單元測試＋三種介面語言實際跑「收音 → 辨識 → 翻譯 → 逐字稿 → 設定 → 橫式」並截圖） | 安裝 Xcode、xcodegen、cmake，把模型照步驟三的 `asr/`、`llm/` 結構放進 `ios/dist/iphone-models/` 後執行 `sh ios/scripts/test_simulator.sh`；指定機型 `SIMULATOR="iPhone 17e" sh ios/scripts/test_simulator.sh`，只跑單元測試 `UNIT_ONLY=1 sh ios/scripts/test_simulator.sh`；截圖在 `ios/build/test-screenshots/` | 無法執行（沒有 iOS 模擬器） |
 | 完整編譯 `.ipa`（含 llama.cpp / sherpa-onnx 連結） | 安裝 Xcode（開過一次並同意授權）、xcodegen、cmake 後執行 `sh ios/scripts/build_ipa.sh`，產出 `ios/dist/OfflineBilingualSubtitle-iOS-unsigned.ipa`（步驟與雲端編譯相同；首次約 10 分鐘，之後只重編 App）；或用步驟一的雲端編譯 | 只能用步驟一的雲端編譯 |
 
 型別檢查只涵蓋 Swift 原始碼；Objective-C++ 橋接與第三方函式庫的連結，仍以雲端編譯（或本機 Xcode）結果為準。收音中斷／前後台切換等行為需在 iPhone 實機上測試。
