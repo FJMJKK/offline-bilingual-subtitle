@@ -52,6 +52,11 @@ targets:
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
         CODE_SIGN_IDENTITY: ""
+    # 測試只在模擬器跑（sh ios/scripts/test_simulator.sh）；`xcodebuild build` 不會編測試目標，iPhone 版建置不受影響
+    scheme:
+      testTargets:
+        - OfflineBilingualSubtitleTests
+        - OfflineBilingualSubtitleUITests
     dependencies:
       - framework: ThirdParty/sherpa-onnx/sherpa-onnx.xcframework
         embed: false
@@ -69,3 +74,33 @@ targets:
       - sdk: MetalKit.framework
       - sdk: MetalPerformanceShaders.framework
       - sdk: UIKit.framework
+
+  # 單元測試：語言規則、簡繁轉換、模式選擇、提示詞、介面文字（掛在 App 內執行，可讀 App 內的詞庫）
+  OfflineBilingualSubtitleTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: OfflineBilingualSubtitleTests
+    dependencies:
+      - target: OfflineBilingualSubtitle
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.bilingual.subtitle.tests
+        TARGETED_DEVICE_FAMILY: "1"
+
+  # 介面測試：三種語言 × 直式／橫式實際操作並截圖（需要模擬器與模型，見 scripts/test_simulator.sh）
+  OfflineBilingualSubtitleUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: OfflineBilingualSubtitleUITests
+    dependencies:
+      - target: OfflineBilingualSubtitle
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.bilingual.subtitle.uitests
+        TARGETED_DEVICE_FAMILY: "1"
