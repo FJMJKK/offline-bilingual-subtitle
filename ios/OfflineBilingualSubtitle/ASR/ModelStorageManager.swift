@@ -61,8 +61,9 @@ final class ModelStorageManager {
                - model.int8.onnx
                - tokens.txt
             4. llm/ （本地翻譯模型 .gguf）：
-               - 推薦 6GB iPhone (12 Pro Max / 13 Pro)：Qwen3-0.6B-Q4_K_M.gguf 或 Qwen3-1.7B-Q4_K_M.gguf
-               - 推薦 12GB+ iPhone (18 Pro)：Qwen3-1.7B-Q4_K_M.gguf 或 Qwen2.5-3B-Instruct-Q4_K_M.gguf
+               - 推薦 8GB 以上 iPhone（15 Pro 及更新）：Qwen3-1.7B-Q4_K_M.gguf 或 Qwen2.5-3B-Instruct-Q4_K_M.gguf
+               - 推薦 8GB 以下 iPhone（15 / 14 系列及更早）：Qwen3-0.6B-Q4_K_M.gguf 或 Qwen3-1.7B-Q4_K_M.gguf
+               - 超出 iOS 給本 App 記憶體上限的模型會在 App 內標示並停用，避免被系統強制關閉
             """
             try? guide.write(to: readmeURL, atomically: true, encoding: .utf8)
         }
@@ -144,11 +145,16 @@ final class ModelStorageManager {
         return destURL
     }
 
-    private func nonEmptyFileExists(_ url: URL) -> Bool {
+    /// 檔案大小（bytes）；不存在或無法讀取時回傳 0
+    func fileSize(of url: URL) -> Int64 {
         guard let attrs = try? fm.attributesOfItem(atPath: url.path),
               let size = attrs[.size] as? NSNumber else {
-            return false
+            return 0
         }
-        return size.int64Value > 0
+        return size.int64Value
+    }
+
+    private func nonEmptyFileExists(_ url: URL) -> Bool {
+        fileSize(of: url) > 0
     }
 }

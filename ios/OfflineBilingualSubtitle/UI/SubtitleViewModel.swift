@@ -162,28 +162,56 @@ final class SubtitleViewModel: ObservableObject {
     func scanAndLoadDefaultLlm() async {
         let models = storage.scanLlmModels()
         availableLlmModels = models
+        // 只從放得進本機 App 記憶體上限的模型中挑選，避免載入後被 iOS 強制關閉
+        let loadable = models.filter { canLoadLlmModel($0) }
 
-        // 6GB iPhone（12 Pro Max / 13 Pro）優先挑選 0.6B 或 Q4_K_M 避免 OOM；18 Pro 優先挑 1.7B Q4_K_M
+        // 8GB 以下機型優先挑選 0.6B 或 Q4_K_M 避免 OOM；8GB 以上（15 Pro 及更新）優先挑 Qwen3-1.7B Q4
         let preferred: URL? = if memoryProfile.isCompactMemoryDevice {
-            models.first { $0.lastPathComponent.localizedCaseInsensitiveContains("0.6B") }
-                ?? models.first { $0.lastPathComponent.localizedCaseInsensitiveContains("Q4_K_M") }
-                ?? models.first
+            loadable.first { $0.lastPathComponent.localizedCaseInsensitiveContains("0.6B") }
+                ?? loadable.first { $0.lastPathComponent.localizedCaseInsensitiveContains("Q4_K_M") }
+                ?? loadable.first
         } else {
-            models.first { $0.lastPathComponent.localizedCaseInsensitiveContains("Qwen3-1.7B") && $0.lastPathComponent.localizedCaseInsensitiveContains("Q4") }
-                ?? models.first { $0.lastPathComponent.localizedCaseInsensitiveContains("Qwen3-1.7B") }
-                ?? models.first
+            loadable.first { $0.lastPathComponent.localizedCaseInsensitiveContains("Qwen3-1.7B") && $0.lastPathComponent.localizedCaseInsensitiveContains("Q4") }
+                ?? loadable.first { $0.lastPathComponent.localizedCaseInsensitiveContains("Qwen3-1.7B") }
+                ?? loadable.first
         }
 
         guard let target = preferred else {
             activeLlmModelName = nil
-            llmState = .missingModel("請匯入 .gguf 模型（6GB 機型建議 Qwen3-0.6B-Q4_K_M.gguf，18 Pro 建議 Qwen3-1.7B-Q4_K_M.gguf）")
+            if models.isEmpty {
+                llmState = .missingModel("請匯入 .gguf 模型（8GB 以上機型建議 Qwen3-1.7B-Q4_K_M.gguf，8GB 以下建議 Qwen3-0.6B-Q4_K_M.gguf）")
+            } else {
+                let budget = DeviceMemoryProfile.gbText(memoryProfile.appMemoryBudgetBytes)
+                llmState = .missingModel("找到 \(models.count) 個 .gguf，但都超出 iOS 給本 App 的記憶體上限（約 \(budget)），請匯入較小的模型，例如 Qwen3-1.7B-Q4_K_M.gguf")
+            }
             return
         }
 
         await loadLlmModel(at: target)
     }
 
+    /// 依啟動時量到的 App 記憶體上限，判斷該 GGUF 載入後是否會超出（超出會被 iOS 強制關閉）
+    func canLoadLlmModel(_ url: URL) -> Bool {
+        memoryProfile.canLoadLlm(modelFileBytes: storage.fileSize(of: url))
+    }
+
     func loadLlmModel(at url: URL) async {
+        let fileBytes = storage.fileSize(of: url)
+        guard memoryProfile.canLoadLlm(modelFileBytes: fileBytes) else {
+            let need = DeviceMemoryProfile.gbText(memoryProfile.requiredBytesForLlm(modelFileBytes: fileBytes))
+            let budget = DeviceMemoryProfile.gbText(memoryProfile.appMemoryBudgetBytes)
+            let message = "記憶體不足：\(url.lastPathComponent) 連同語音辨識約需 \(need)，超過 iOS 給本 App 的上限（約 \(budget)），載入會被系統強制關閉。請改用較小的模型，例如 Qwen3-1.7B-Q4_K_M。"
+            availableLlmModels = storage.scanLlmModels()
+            if llamaTranslator.isModelLoaded, let active = activeLlmModelName {
+                // 目前的模型仍可正常翻譯，只提示不切換
+                llmState = .ready(active)
+                errorBanner = message
+            } else {
+                llmState = .error(message)
+            }
+            return
+        }
+
         llamaTranslator.cancelCurrentTranslation()
         llmState = .loading("正在以 Metal GPU 載入 \(url.lastPathComponent)…")
         errorBanner = nil
@@ -207,7 +235,9 @@ final class SubtitleViewModel: ObservableObject {
                     try ModelStorageManager.shared.importLlmModel(from: url)
                 }.value
                 await loadLlmModel(at: dest)
-                showToast("已匯入並載入 \(dest.lastPathComponent)")
+                if activeLlmModelName == dest.lastPathComponent {
+                    showToast("已匯入並載入 \(dest.lastPathComponent)")
+                }
             } catch {
                 llmState = .error("模型匯入失敗：\(error.localizedDescription)")
             }

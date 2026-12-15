@@ -520,11 +520,16 @@ private struct ModelManagerSheet: View {
                         .font(.subheadline)
                     Text(
                         viewModel.memoryProfile.isCompactMemoryDevice
-                            ? "偵測為 6GB RAM 機型（如 iPhone 12 Pro Max / 13 Pro），已自動優化 KV Cache，建議搭配 Qwen3-0.6B-Q4_K_M 或 Qwen3-1.7B-Q4_K_M。"
-                            : "偵測為高記憶體旗艦機型（如 iPhone 18 Pro），已啟用完整 Metal GPU 與 2048 Context。"
+                            ? "偵測為 8GB 以下 RAM 機型（如 iPhone 15 / 14 系列及更早），已自動優化 KV Cache，建議搭配 Qwen3-0.6B-Q4_K_M 或 Qwen3-1.7B-Q4_K_M。"
+                            : "偵測為 8GB 以上 RAM 機型（如 iPhone 15 Pro 及更新），已啟用完整 Metal GPU 與 2048 Context，建議 Qwen3-1.7B-Q4_K_M。"
                     )
                     .font(.caption)
                     .foregroundColor(.secondary)
+                    if viewModel.memoryProfile.appMemoryBudgetBytes > 0 {
+                        Text("iOS 給本 App 的記憶體上限約 \(DeviceMemoryProfile.gbText(viewModel.memoryProfile.appMemoryBudgetBytes))，超過會被系統強制關閉；放不下的模型會標示並停用。")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
                 }
 
                 Section("第一階段 ASR（我的 iPhone → 離線雙語字幕 → asr/）") {
@@ -545,6 +550,7 @@ private struct ModelManagerSheet: View {
                     } else {
                         ForEach(viewModel.availableLlmModels, id: \.self) { url in
                             let selected = url.lastPathComponent == viewModel.activeLlmModelName
+                            let fits = viewModel.canLoadLlmModel(url)
                             Button {
                                 Task {
                                     await viewModel.loadLlmModel(at: url)
@@ -553,8 +559,10 @@ private struct ModelManagerSheet: View {
                             } label: {
                                 HStack {
                                     VStack(alignment: .leading) {
-                                        Text(url.lastPathComponent).foregroundColor(.primary)
-                                        Text(fileSizeLabel(url)).font(.caption2).foregroundColor(.secondary)
+                                        Text(url.lastPathComponent).foregroundColor(fits ? .primary : .secondary)
+                                        Text(fits ? fileSizeLabel(url) : "\(fileSizeLabel(url)) · 超出本機記憶體上限")
+                                            .font(.caption2)
+                                            .foregroundColor(fits ? .secondary : .orange)
                                     }
                                     Spacer()
                                     if selected {
@@ -562,6 +570,7 @@ private struct ModelManagerSheet: View {
                                     }
                                 }
                             }
+                            .disabled(!fits)
                         }
                     }
 
@@ -593,7 +602,7 @@ private struct ModelManagerSheet: View {
     }
 
     private func fileSizeLabel(_ url: URL) -> String {
-        let bytes = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
+        let bytes = ModelStorageManager.shared.fileSize(of: url)
         return "\(bytes / (1024 * 1024)) MB"
     }
 }
