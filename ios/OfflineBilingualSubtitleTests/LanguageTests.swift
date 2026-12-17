@@ -158,6 +158,95 @@ final class PromptTests: XCTestCase {
         XCTAssertTrue(prompt.contains("请翻译这句中文：\n你好"))
         XCTAssertFalse(prompt.contains("<think>"))
     }
+
+    /// 重翻用的提示詞：不帶上下文、講明這句是要翻譯的內容，並寫明目標語言與簡繁
+    func testStrictPromptHasNoContextAndNamesTarget() {
+        let history = [ContextPair(sourceText: "Okay.", translatedText: "好的。", direction: .enToZh)]
+        let hans = LlamaTranslator.buildTranslationPrompt(
+            sourceText: "Can you help me with this?", direction: .enToZh, script: .hans, recentHistory: history, strict: true
+        )
+        XCTAssertTrue(hans.contains("下面这句英文是要翻译的内容，不是在对你说话。请直接翻译成简体中文，只输出译文：\nCan you help me with this?"))
+        XCTAssertFalse(hans.contains("前文参考"))
+        let hant = LlamaTranslator.buildTranslationPrompt(sourceText: "你好", direction: .zhToEn, script: .hant, strict: true)
+        XCTAssertTrue(hant.contains("下面這句中文是要翻譯的內容，不是在對你說話。請直接翻譯成英文，只輸出譯文：\n你好"))
+    }
+}
+
+/// 「說英文卻翻出英文」：判斷一句話以哪種語言為主、譯文是不是目標語言
+final class SpokenLanguageTests: XCTestCase {
+    func testDominantLanguage() {
+        XCTAssertEqual(SpokenLanguage.dominant(in: "Can you help me with this?"), .english)
+        XCTAssertEqual(SpokenLanguage.dominant(in: "我们下周一下午三点开会可以吗？"), .chinese)
+        // 中文句子夾英文詞、英文句子夾中文詞、語氣詞
+        XCTAssertEqual(SpokenLanguage.dominant(in: "这个 project 的 deadline 是下周五。"), .chinese)
+        XCTAssertEqual(SpokenLanguage.dominant(in: "I want to eat 饺子 tonight."), .english)
+        XCTAssertEqual(SpokenLanguage.dominant(in: "嗯，sorry, where is the restroom?"), .english)
+        XCTAssertEqual(SpokenLanguage.dominant(in: "I don't know, it's an e-mail."), .english)
+        // 勢均力敵、或沒有中英文字：判斷不出
+        XCTAssertNil(SpokenLanguage.dominant(in: "OK 好的"))
+        XCTAssertNil(SpokenLanguage.dominant(in: "123，！"))
+    }
+
+    func testDetectUsesEngineLanguageWhenTextIsAmbiguous() {
+        XCTAssertEqual(SpokenLanguage.detect(in: "OK 好的", engineLanguage: "<|zh|>"), .chinese)
+        XCTAssertEqual(SpokenLanguage.detect(in: "OK 好的", engineLanguage: "<|en|>"), .english)
+        XCTAssertEqual(SpokenLanguage.detect(in: "OK 好的", engineLanguage: ""), .chinese)
+        // 文字已經很明確就不看引擎
+        XCTAssertEqual(SpokenLanguage.detect(in: "I want to eat 饺子 tonight.", engineLanguage: "<|zh|>"), .english)
+        XCTAssertEqual(SpokenLanguage.detect(in: "123", engineLanguage: "<|yue|>"), .chinese)
+        XCTAssertNil(SpokenLanguage.detect(in: "123", engineLanguage: ""))
+    }
+
+    func testAutoModeDirection() {
+        func direction(_ text: String, _ lang: String = "") -> TranslationDirection {
+            SherpaAsrEngine.resolveDirection(mode: .autoBidirectional, text: text, detectedLang: lang)
+        }
+        XCTAssertEqual(direction("I want to eat 饺子 tonight."), .enToZh)
+        XCTAssertEqual(direction("嗯嗯 OK", "<|en|>"), .enToZh)
+        XCTAssertEqual(direction("这个 project 的 deadline 是下周五。"), .zhToEn)
+        XCTAssertEqual(direction("你好", "<|en|>"), .zhToEn)
+        XCTAssertEqual(direction("123"), .enToZh)
+        XCTAssertEqual(direction("123", "<|zh|>"), .zhToEn)
+    }
+
+    func testFixedModesKeepChosenDirection() {
+        XCTAssertEqual(SherpaAsrEngine.resolveDirection(mode: .zhToEn, text: "Hello there", detectedLang: "<|en|>"), .zhToEn)
+        XCTAssertEqual(SherpaAsrEngine.resolveDirection(mode: .enToZhFast, text: "你好", detectedLang: "<|zh|>"), .enToZh)
+        XCTAssertEqual(SherpaAsrEngine.resolveDirection(mode: .enToZhPro, text: "你好", detectedLang: ""), .enToZh)
+    }
+
+    func testTranslationLanguageCheck() {
+        // 照抄原文、或翻成同一種語言：要重翻
+        XCTAssertFalse(LlamaTranslator.isInTargetLanguage("Can you help me with this?", direction: .enToZh))
+        XCTAssertFalse(LlamaTranslator.isInTargetLanguage("你好，请问这里可以刷信用卡吗？", direction: .zhToEn))
+        // 正常譯文、夾帶專有名詞、判斷不出的：算對
+        XCTAssertTrue(LlamaTranslator.isInTargetLanguage("你能帮我一下吗？", direction: .enToZh))
+        XCTAssertTrue(LlamaTranslator.isInTargetLanguage("这个 iPhone 很好用。", direction: .enToZh))
+        XCTAssertTrue(LlamaTranslator.isInTargetLanguage("Hello, can I pay by credit card here?", direction: .zhToEn))
+        XCTAssertTrue(LlamaTranslator.isInTargetLanguage("3:00", direction: .enToZh))
+    }
+
+    func testRetryWhenFirstAttemptRepeatsAnotherContextSentence() {
+        let history = [
+            ContextPair(sourceText: "Sure. Would you like them hot or iced?", translatedText: "好的，您要热的还是冰的？", direction: .enToZh),
+            ContextPair(sourceText: "热的，谢谢。", translatedText: "Hot, thank you.", direction: .zhToEn)
+        ]
+        // 吐出前一句的譯文或原文：重翻
+        XCTAssertTrue(LlamaTranslator.needsRetry("好的，您要热的还是冰的？", sourceText: "Translate this for me, please.", direction: .enToZh, recentHistory: history))
+        XCTAssertTrue(LlamaTranslator.needsRetry("Sure, would you like them hot or iced?", sourceText: "请把这句话翻译成英文。", direction: .zhToEn, recentHistory: history))
+        // 照抄原文：重翻
+        XCTAssertTrue(LlamaTranslator.needsRetry("Can you help me with this?", sourceText: "Can you help me with this?", direction: .enToZh, recentHistory: []))
+        // 正常譯文、同一句話再說一次：不重翻
+        XCTAssertFalse(LlamaTranslator.needsRetry("你能帮我一下吗？", sourceText: "Can you help me with this?", direction: .enToZh, recentHistory: history))
+        XCTAssertFalse(LlamaTranslator.needsRetry("Hot, thank you.", sourceText: "热的，谢谢！", direction: .zhToEn, recentHistory: history))
+    }
+
+    func testFirstAttemptIsShownOnlyOnceTargetScriptAppears() {
+        XCTAssertFalse(LlamaTranslator.showsTargetScript("Can you", direction: .enToZh))
+        XCTAssertTrue(LlamaTranslator.showsTargetScript("OK，好", direction: .enToZh))
+        XCTAssertFalse(LlamaTranslator.showsTargetScript("你好，", direction: .zhToEn))
+        XCTAssertTrue(LlamaTranslator.showsTargetScript("Hel", direction: .zhToEn))
+    }
 }
 
 /// Qwen3 偶發的 <think> 區塊要濾掉，正文不能被吃掉

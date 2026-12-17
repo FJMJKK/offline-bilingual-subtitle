@@ -71,7 +71,7 @@ final class FileAudioInput: AudioInput {
         return chunk
     }
 
-    private static func loadMono16k(_ url: URL) throws -> [Float] {
+    static func loadMono16k(_ url: URL) throws -> [Float] {
         let file = try AVAudioFile(forReading: url)
         let inFormat = file.processingFormat
         guard let input = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: AVAudioFrameCount(file.length)),

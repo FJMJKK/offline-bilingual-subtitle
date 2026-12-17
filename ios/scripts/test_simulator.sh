@@ -151,6 +151,26 @@ else
   make_audio Tingting zh_CN zh_cn "大家好，今天主要讨论新产品的上市时间。我们的系统后来升级了，里面的头发样本都很干净。"
   make_audio Meijia zh_TW zh_tw "不好意思，請問最近的捷運站怎麼走？走路大概要多久？"
   make_audio Samantha en_US en "Thanks for joining. The beta build is now running on twenty test devices. Let's aim to finalize the design by Friday."
+  # 中英交替的對話（ConversationTranslationTests 用）：檔名 -zh / -en 是說的語言；
+  # 用中文語音念英文模擬中國口音，另含很短的英文、語氣詞、像在問 AI 的問句、中英夾雜
+  rm -f "$AUDIO_DIR"/conv-*.wav
+  make_audio Tingting zh_CN conv-01-zh "你好，请问这里可以刷信用卡吗？"
+  make_audio Samantha en_US conv-02-en "Yes, we accept all major credit cards."
+  make_audio Tingting zh_CN conv-03-zh "好的，那我要两杯拿铁，一杯不要糖。"
+  make_audio Samantha en_US conv-04-en "Sure. Would you like them hot or iced?"
+  make_audio Tingting zh_CN conv-05-en "Hot, please. And can I get a receipt?"
+  make_audio Samantha en_US conv-06-en "Okay."
+  make_audio Daniel en_GB conv-07-en "Thank you so much."
+  make_audio Meijia zh_TW conv-08-zh "不客氣，祝你有美好的一天。"
+  make_audio Tingting zh_CN conv-09-en "Um, sorry, where is the restroom?"
+  make_audio Aman en_IN conv-10-en "It's down the hall, on your left."
+  make_audio Meijia zh_TW conv-11-en "Got it, thanks."
+  make_audio Tingting zh_CN conv-12-zh "这个 project 的 deadline 是下周五。"
+  make_audio Tingting zh_CN conv-13-en "I want to eat 饺子 tonight."
+  make_audio Samantha en_US conv-14-en "Can you help me with this?"
+  make_audio Daniel en_GB conv-15-en "What time is it now?"
+  make_audio Tingting zh_CN conv-16-zh "我们下周一下午三点开会可以吗？"
+  make_audio Samantha en_US conv-17-en "That works for me. See you then."
 
   rm -rf "$SHOT_DIR"
   mkdir -p "$SHOT_DIR"

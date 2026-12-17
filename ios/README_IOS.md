@@ -74,7 +74,7 @@ Sideloadly 有 Windows 與 macOS 版，流程相同：
 | 項目 | macOS | Windows |
 |---|---|---|
 | Swift 型別檢查（不需 Xcode，只要 Command Line Tools） | `sh ios/scripts/typecheck.sh` | 無法執行（沒有 Apple SDK） |
-| 模擬器自動化測試（單元測試＋三種介面語言實際跑「收音 → 辨識 → 翻譯 → 逐字稿 → 設定 → 橫式」並截圖） | 安裝 Xcode、xcodegen、cmake，把模型照步驟三的 `asr/`、`llm/` 結構放進 `ios/dist/iphone-models/` 後執行 `sh ios/scripts/test_simulator.sh`；指定機型 `SIMULATOR="iPhone 17e" sh ios/scripts/test_simulator.sh`，只跑單元測試 `UNIT_ONLY=1 sh ios/scripts/test_simulator.sh`；截圖在 `ios/build/test-screenshots/` | 無法執行（沒有 iOS 模擬器） |
+| 模擬器自動化測試（單元測試＋用真模型跑一段中英交替對話，確認每句都翻成另一種語言＋三種介面語言實際跑「收音 → 辨識 → 翻譯 → 逐字稿 → 設定 → 橫式」並截圖） | 安裝 Xcode、xcodegen、cmake，把模型照步驟三的 `asr/`、`llm/` 結構放進 `ios/dist/iphone-models/` 後執行 `sh ios/scripts/test_simulator.sh`；指定機型 `SIMULATOR="iPhone 17e" sh ios/scripts/test_simulator.sh`，只跑單元測試 `UNIT_ONLY=1 sh ios/scripts/test_simulator.sh`；截圖在 `ios/build/test-screenshots/` | 無法執行（沒有 iOS 模擬器） |
 | 完整編譯 `.ipa`（含 llama.cpp / sherpa-onnx 連結） | 安裝 Xcode（開過一次並同意授權）、xcodegen、cmake 後執行 `sh ios/scripts/build_ipa.sh`，產出 `ios/dist/OfflineBilingualSubtitle-iOS-unsigned.ipa`（步驟與雲端編譯相同；首次約 10 分鐘，之後只重編 App）；或用步驟一的雲端編譯 | 只能用步驟一的雲端編譯 |
 
 型別檢查只涵蓋 Swift 原始碼；Objective-C++ 橋接與第三方函式庫的連結，仍以雲端編譯（或本機 Xcode）結果為準。收音中斷／前後台切換等行為需在 iPhone 實機上測試。
