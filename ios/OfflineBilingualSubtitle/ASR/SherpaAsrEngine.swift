@@ -312,7 +312,7 @@ final class SherpaAsrEngine {
         let draft = lastDraftText
         guard !draft.isEmpty else { return nil }
         NSLog("[SherpaAsrEngine] Final decode empty; keeping last draft as final: %@", draft)
-        return AsrFinalResult(text: draft, direction: resolveDirection(mode: currentMode, text: draft, detectedLang: ""))
+        return AsrFinalResult(text: draft, direction: Self.resolveDirection(mode: currentMode, text: draft, detectedLang: ""))
     }
 
     /// 除錯用：將定稿片段（16kHz mono float）存成 16-bit PCM WAV 至 Documents/asr_debug/
@@ -367,11 +367,14 @@ final class SherpaAsrEngine {
         }
         let cleaned = cleanTranscript(res.text)
         guard !cleaned.isEmpty else { return nil }
-        let direction = resolveDirection(mode: currentMode, text: cleaned, detectedLang: res.lang)
+        let direction = Self.resolveDirection(mode: currentMode, text: cleaned, detectedLang: res.lang)
         return AsrFinalResult(text: cleaned, direction: direction)
     }
 
-    private func resolveDirection(
+    /// 這句要往哪個方向翻。固定模式照使用者選的；自動模式看這句以哪種語言為主：
+    /// 英文句子夾一兩個中文詞（I want to eat 饺子 tonight）、或辨識出「嗯」之類的語氣詞，仍算英文，
+    /// 否則會被當成中文「翻成英文」，畫面上就變成英文翻英文
+    static func resolveDirection(
         mode: TranslationMode,
         text: String,
         detectedLang: String
@@ -382,24 +385,10 @@ final class SherpaAsrEngine {
         case .zhToEn:
             return .zhToEn
         case .autoBidirectional:
-            var cjkCount = 0
-            var latinCount = 0
-            for scalar in text.unicodeScalars {
-                if scalar.value >= 0x4E00 && scalar.value <= 0x9FFF {
-                    cjkCount += 1
-                } else if (scalar.value >= 0x41 && scalar.value <= 0x5A) ||
-                          (scalar.value >= 0x61 && scalar.value <= 0x7A) {
-                    latinCount += 1
-                }
+            switch SpokenLanguage.detect(in: text, engineLanguage: detectedLang) {
+            case .chinese: return .zhToEn
+            case .english, nil: return .enToZh
             }
-            if cjkCount >= 2 || (cjkCount >= 1 && cjkCount * 2 >= latinCount) {
-                return .zhToEn
-            }
-            if latinCount > 0 {
-                return .enToZh
-            }
-            let lowerLang = detectedLang.lowercased()
-            return (lowerLang.contains("zh") || lowerLang.contains("yue")) ? .zhToEn : .enToZh
         }
     }
 

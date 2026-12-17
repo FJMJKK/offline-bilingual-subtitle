@@ -74,6 +74,60 @@ enum TranslationMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// 一段文字主要是中文還是英文。
+/// 漢字約 1.5 個算一個詞，和英文單字數比，一方達另一方 1.5 倍以上才算「明確」；
+/// 所以英文句裡夾一兩個語氣詞（嗯、呃）或中文名詞，仍算英文；中文句裡夾 project、deadline 仍算中文。
+enum SpokenLanguage: Equatable {
+    case chinese
+    case english
+
+    /// 明確是哪一種語言；勢均力敵、或沒有中文字也沒有英文字時回傳 nil
+    static func dominant(in text: String) -> SpokenLanguage? {
+        let (han, words) = counts(text)
+        if han == 0 && words == 0 { return nil }
+        if words == 0 { return .chinese }
+        if han == 0 { return .english }
+        let zh = Double(han) / 1.5
+        let en = Double(words)
+        if zh >= en * 1.5 { return .chinese }
+        if en >= zh * 1.5 { return .english }
+        return nil
+    }
+
+    /// 自動模式判斷這句是哪種語言：先看文字；勢均力敵時看辨識引擎判斷的語言（SenseVoice 的 zh、yue、en），
+    /// 再不行就看哪邊多；什麼都沒有時回傳 nil
+    static func detect(in text: String, engineLanguage: String) -> SpokenLanguage? {
+        if let clear = dominant(in: text) { return clear }
+        let hint = engineLanguage.lowercased()
+        if hint.contains("zh") || hint.contains("yue") { return .chinese }
+        if hint.contains("en") { return .english }
+        let (han, words) = counts(text)
+        if han == 0 && words == 0 { return nil }
+        return Double(han) / 1.5 >= Double(words) ? .chinese : .english
+    }
+
+    /// 漢字數、英文單字數（單字內的 ' 與 - 不斷字，如 don't、e-mail）
+    private static func counts(_ text: String) -> (han: Int, words: Int) {
+        var han = 0
+        var words = 0
+        var inWord = false
+        for scalar in text.unicodeScalars {
+            let value = scalar.value
+            if (0x41...0x5A).contains(value) || (0x61...0x7A).contains(value) {
+                if !inWord { words += 1 }
+                inWord = true
+                continue
+            }
+            if inWord && (scalar == "'" || scalar == "\u{2019}" || scalar == "-") { continue }
+            inWord = false
+            if (0x4E00...0x9FFF).contains(value) || (0x3400...0x4DBF).contains(value) || (0xF900...0xFAFF).contains(value) {
+                han += 1
+            }
+        }
+        return (han, words)
+    }
+}
+
 struct ContextPair: Hashable {
     let sourceText: String
     let translatedText: String

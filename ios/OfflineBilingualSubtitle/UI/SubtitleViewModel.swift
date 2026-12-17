@@ -647,7 +647,9 @@ final class SubtitleViewModel: ObservableObject {
                         Task { @MainActor in self.setStreamingTranslation(id: job.entryId, raw: accumulated) }
                     }
                     finishTranslation(id: job.entryId, raw: finalTranslation)
-                    if !finalTranslation.isEmpty {
+                    // 翻錯語言的句子（例如英文被照抄）不放進上下文，免得下一句跟著學
+                    if !finalTranslation.isEmpty,
+                       LlamaTranslator.isInTargetLanguage(finalTranslation, direction: job.direction) {
                         recentContextHistory.append(ContextPair(
                             sourceText: entry.sourceRaw,
                             translatedText: finalTranslation,
